@@ -28,6 +28,7 @@ API_SPACE = "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space"
 # 不带参数的后果就是实测里那些「发布了 N 张图片」的条目：动态其实都有正文，全被接口吃掉了。
 OPUS_FEATURES = "features=itemOpusStyle"
 DYNAMIC_URL = "https://t.bilibili.com/"
+BILIBILI_LIGHT_URL = "https://www.bilibili.com/robots.txt"
 VIDEO_URL = "https://www.bilibili.com/video/"
 PLAYER_URL = "https://player.bilibili.com/player.html"
 # 移动版播放页：用另一套播放器（mplayer.js），喂渐进式 mp4，iOS 能播；
@@ -646,6 +647,8 @@ def _title(o: dict) -> str:
 @register
 class BilibiliProvider(Provider):
     type = "bilibili"
+    browser_group = "www.bilibili.com"
+    lightweight_url = BILIBILI_LIGHT_URL
     description = "B 站动态（关注动态 / UP 主空间）"
 
     def page_url(self) -> str:
@@ -670,7 +673,8 @@ class BilibiliProvider(Provider):
         offset: str | None = None
 
         for page in range(1, max_pages + 1):
-            result = bridge.evaluate(EXTRACT_JS.replace("__URL__", self._page_url(page, offset)))
+            code = EXTRACT_JS.replace("__URL__", self._page_url(page, offset))
+            result = self._evaluate_list(bridge, code)
             if not result or not result.get("ok"):
                 detail = (result or {}).get("message") or (result or {}).get("error") or result
                 raise RuntimeError(f"B 站接口返回异常（第 {page} 页）: {detail}")
@@ -783,7 +787,7 @@ class BilibiliProvider(Provider):
         每条只补一次（extra.fulltext），补完顺手打上 content_locked：否则下一轮
         Store.merge 会用重新渲染出来的摘要把正文盖回去。
         """
-        budget = int(self.opt("max_fulltext_per_run", 10))
+        budget = int(self.opt("max_fulltext_per_run", 30))
         todo: list[tuple[Item, re.Match, str]] = []
         for item in items:
             if item.extra.get("fulltext") or item.extra.get("kind"):
@@ -796,7 +800,7 @@ class BilibiliProvider(Provider):
             return items
 
         total = min(len(todo), budget)
-        print(f"    [全文] 待补 {len(todo)} 篇，本次最多处理 {budget} 篇")
+        print(f"    [全文] 待补 {len(todo)} 篇，本次最多处理 {total} 篇")
         for n, (item, para, url) in enumerate(todo[:budget], 1):
             result = bridge.evaluate(FULLTEXT_JS.replace("__URL__", url)) or {}
             if not result.get("ok"):
@@ -916,7 +920,7 @@ class BilibiliProvider(Provider):
         # 只会让这条永远不进 feed，手里那份摘要照发。
         # 放在最后是有意的：合集（extra.kind）要照旧参与合成和记账，
         # 不能被扣掉 —— 否则下一轮看不到 digest_ids，同一批图片会被重复合成。
-        if self.opt("fulltext", True) and int(self.opt("max_fulltext_per_run", 10)) > 0:
+        if self.opt("fulltext", True) and int(self.opt("max_fulltext_per_run", 30)) > 0:
             self.held_ids = {
                 i.id for i in items
                 if not i.extra.get("kind")

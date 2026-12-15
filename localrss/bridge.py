@@ -130,7 +130,7 @@ class Bridge:
             return None
 
     def open_browser(self, app: str) -> bool:
-        """打开浏览器窗口（macOS 的 `open -a`），返回是否成功。
+        """在后台打开浏览器窗口（macOS 的 `open -g -a`），返回是否成功。
 
         浏览器进程在「最后一个窗口被关掉」之后还会留在后台，但扩展的连接跟着
         窗口一起没了、且不会自己重连 —— 开个窗口是让它回来的唯一办法。
@@ -138,7 +138,7 @@ class Bridge:
         """
         try:
             proc = subprocess.run(
-                ["open", "-a", app], capture_output=True, text=True, timeout=30
+                ["open", "-g", "-a", app], capture_output=True, text=True, timeout=30
             )
         except (OSError, subprocess.SubprocessError) as e:
             print(f"打开浏览器 {app!r} 失败：{e}", file=sys.stderr)
@@ -163,18 +163,19 @@ class Bridge:
         的 PAGE_CHECK_JS），同站时抓到的是别的页面的数据。
         """
         data = self.try_call("find_tab", {"url": url})
+        args: dict = {"url": url}
+        if group_title:
+            args["group_title"] = group_title
         if data is None:
             # 本 session 里根本没有这个站点的标签页：新开一个，不动用户自己的页面
             print(f"    [标签页] 新开 {url}", file=sys.stderr)
-            self.call("navigate", {"url": url, "newTab": True})
+            args["newTab"] = True
+            self.call("navigate", args)
             return
         current = str(data.get("url") or "")
         if same_page(current, url):
             return
         print(f"    [标签页] 从同站的 {current} 导航到 {url}", file=sys.stderr)
-        args: dict = {"url": url}
-        if group_title:
-            args["group_title"] = group_title
         self.call("navigate", args)
 
     def evaluate(self, code: str):

@@ -34,6 +34,7 @@ from ..bridge import Bridge
 from ..models import Item
 from . import register
 from .base import Provider, retry_call
+from .bilibili import BILIBILI_LIGHT_URL
 
 API = "https://api.bilibili.com/x/msgfeed/{entry}"
 MESSAGE_PAGE = "https://message.bilibili.com/#/{tab}"
@@ -70,7 +71,7 @@ PAGE_SETTLE_S = 4.0
 EXTRACT_JS = r"""
 (async () => {
   try {
-    if (location.hostname !== 'message.bilibili.com') {
+    if (!['www.bilibili.com', 'message.bilibili.com'].includes(location.hostname)) {
       return { ok: false, not_on_page: true,
                error: '当前标签页不在 B 站消息中心（' + location.href + '）' };
     }
@@ -262,6 +263,8 @@ def _content_html(o: dict) -> str:
 @register
 class BilibiliNotifyProvider(Provider):
     type = "bilibili_notify"
+    browser_group = "www.bilibili.com"
+    lightweight_url = BILIBILI_LIGHT_URL
     description = "B 站消息中心（收到的赞 / 回复我的 / @我的）"
 
     @property
@@ -275,14 +278,9 @@ class BilibiliNotifyProvider(Provider):
     def page_url(self) -> str:
         return MESSAGE_PAGE.format(tab=self.entries[0])
 
-    def setup(self, bridge: Bridge) -> None:
-        """把标签页切到 message.bilibili.com。
-
-        消息接口是同站请求（api.bilibili.com 和 message.bilibili.com 同一个注册域），
-        所以只要页面停在消息中心就行，停在哪个 tab 都无所谓。真正要防的是跨站：
-        上一条源留下的标签页还停在 t.bilibili.com 上时，fetch 会带上别的站的身份，
-        所以这里等页面真的落到 message.bilibili.com 再往下走。
-        """
+    def _setup_regular(self, bridge: Bridge) -> None:
+        """共享轻量页不可用时，退回消息中心。"""
+        self._lightweight = False
         page = bridge.current_page()
         if page.get("host") == MESSAGE_HOST:
             return
@@ -347,7 +345,7 @@ class BilibiliNotifyProvider(Provider):
         url = self._page_url(entry, cursor)
         code = EXTRACT_JS.replace("__URL__", url).replace("__KIND__", entry)
         for attempt in range(2):
-            result = bridge.evaluate(code)
+            result = self._evaluate_list(bridge, code)
             if result and result.get("ok"):
                 return result
             if result and result.get("not_on_page") and attempt == 0:

@@ -11,7 +11,7 @@ import re
 import sys
 import time
 
-from ..bridge import Bridge, StopRequested
+from ..bridge import Bridge, BridgeError, StopRequested, same_page
 from ..models import Item
 
 
@@ -45,6 +45,10 @@ class Provider:
     #: 是否依赖 WebBridge/浏览器。读本地文件的源设成 False，
     #: 这样单独跑它时不用把浏览器拉起来，cli 也不会去 check_bridge。
     needs_browser: bool = True
+    # 同一组的源共用浏览器会话。只读列表可以在同站静态页上请求，省去整页渲染。
+    browser_group = ""
+    lightweight_url = ""
+    _lightweight = False
 
     def __init__(self, options: dict | None = None, common: dict | None = None):
         self.options = dict(options or {})
@@ -123,11 +127,51 @@ class Provider:
         """
         raise NotImplementedError
 
+    def prefetch(self, bridge: Bridge, peers: list[Provider]) -> None:
+        """组内首个源准备好页面后，可为同类型的源预取只读数据。"""
+
     # ---------- 可选 ----------
 
     def setup(self, bridge: Bridge) -> None:
         """切换到正确的标签页；默认实现足够，一般不用改。"""
+        if not self._try_lightweight(bridge):
+            self._setup_regular(bridge)
+
+    def _try_lightweight(self, bridge: Bridge) -> bool:
+        if not self.lightweight_url or not self.opt("lightweight", True):
+            return False
+        try:
+            bridge.ensure_tab(self.lightweight_url, group_title=self.opt("group_title"))
+            self._lightweight = same_page(bridge.evaluate("location.href"), self.lightweight_url)
+            return self._lightweight
+        except BridgeError as e:
+            print(f"    [标签页] 轻量页不可用，改用原页面：{e}", file=sys.stderr)
+            return False
+
+    def _setup_regular(self, bridge: Bridge) -> None:
+        self._lightweight = False
         bridge.ensure_tab(self.page_url(), group_title=self.opt("group_title"))
+
+    def _evaluate_list(self, bridge: Bridge, code: str):
+        """静态页被重定向、无法执行脚本或请求受限时，回原入口再试一次。"""
+        try:
+            result = bridge.evaluate(code)
+        except BridgeError:
+            if not self._lightweight:
+                raise
+            result = None
+        if self._lightweight and (not result or not result.get("ok")):
+            self._setup_regular(bridge)
+            return bridge.evaluate(code)
+        return result
+
+    def feed_image(self, bridge: Bridge | None) -> str:
+        """RSS channel 的 <image>：阅读器里的源图标。返回空字符串 = 不写。
+
+        需要浏览器才能拿到的（比如知乎用户头像）在 fetch 里顺手取好、这里返回；
+        别在这里发请求 —— 抓取已经结束，这时候失败会让整轮白跑。
+        """
+        return ""
 
     def absorbed_ids(self, items: list[Item]) -> set[str]:
         """这些 id 的内容已经包含在列表里别的条目中了 —— 归档时跳过它们。

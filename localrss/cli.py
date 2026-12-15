@@ -9,6 +9,7 @@ import re
 import signal
 import sys
 import threading
+import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -93,8 +94,9 @@ def _group_key(feed_cfg, types: dict) -> str:
     同时跑会互相把页面切走。读本地/直连的源各自一组，互不影响。
     """
     if _needs_browser(feed_cfg, types):
+        shared = getattr(types.get(feed_cfg.type), "browser_group", "")
         host = urlsplit(feed_cfg.site_url or "").netloc.lower()
-        return host or feed_cfg.id
+        return shared or host or feed_cfg.id
     return f"feed:{feed_cfg.id}"
 
 
@@ -195,10 +197,10 @@ def _write_dropped_log(
     log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _run_feed(feed_cfg, cfg: Config, bridge: Bridge | None, force: bool = False) -> dict:
-    provider = providers.create(
+def _make_provider(feed_cfg, cfg: Config):
+    return providers.create(
         feed_cfg.type,
-        feed_cfg.options,
+        {"group_title": cfg.group_title, **feed_cfg.options},
         {
             # 全局关键词 + 该源自己的关键词（feed 级的只影响这个源）
             "exclude_keywords": cfg.exclude_keywords + feed_cfg.exclude_keywords,
@@ -207,7 +209,13 @@ def _run_feed(feed_cfg, cfg: Config, bridge: Bridge | None, force: bool = False)
         },
     )
 
+
+def _run_feed(feed_cfg, cfg: Config, bridge: Bridge | None, force: bool = False,
+              *, provider=None, peers=()) -> dict:
+    provider = provider or _make_provider(feed_cfg, cfg)
     provider.setup(bridge)
+    if peers:
+        provider.prefetch(bridge, peers)
 
     store = Store(cfg.state_dir / f"{feed_cfg.id}.json",
                   history=feed_cfg.history or cfg.history)
@@ -220,7 +228,7 @@ def _run_feed(feed_cfg, cfg: Config, bridge: Bridge | None, force: bool = False)
     known = set() if force else before_ids
 
     items = provider.fetch(bridge, known)
-    merged, added = store.merge(items)
+    merged, added = store.merge_items(before, items)
 
     # 跨窗口的去重指纹：窗口内的对比靠条目本身，窗口外的靠这份表
     # （条目会被 history 裁掉，表不会 —— 见 providers/zhihu.py 的 _dedupe_by_content）
@@ -235,7 +243,9 @@ def _run_feed(feed_cfg, cfg: Config, bridge: Bridge | None, force: bool = False)
     if provider.pruned_ids:
         merged = [i for i in merged if i.id not in provider.pruned_ids]
     # provider 填了新表才覆盖（None = 这个 provider 不玩跨窗口去重）
-    if provider.published_content is not None:
+    fingerprints_changed = (provider.published_content is not None
+                            and provider.published_content != store.seen_content())
+    if fingerprints_changed:
         store.set_seen_content(provider.published_content)
     # 「过滤掉」只算真被规则丢掉的：被收进图片合集的条数不单条出现，但不是丢了信息
     grouped = provider.grouped_items
@@ -250,7 +260,8 @@ def _run_feed(feed_cfg, cfg: Config, bridge: Bridge | None, force: bool = False)
     # 通知里要报的数字：筛选/合集之后**真正进了 RSS 的新条目数**。
     # 不能拿 added（那是抓到的原始条数）：被关键词过滤掉的不算，被并进合集的
     # 单条也不单算（合集自己是一条新条目，会正常算进来）。
-    new_visible = sum(1 for item in visible if item.id not in before_ids)
+    before_guids = {i.rss_guid for i in before}
+    new_visible = sum(1 for item in visible if item.rss_guid not in before_guids)
     # 上一轮被扣住、这一轮进了 feed 的条目（见 zhihu 的 _publishable /
     # _enrich_fulltext）：全文补上了，或者确定补不到、不再扣。对阅读器来说同样是新
     # 内容。它们的 id 早就在 state 里了，光看 before_ids 认不出来，所以靠条目上那个
@@ -274,7 +285,8 @@ def _run_feed(feed_cfg, cfg: Config, bridge: Bridge | None, force: bool = False)
 
     # postprocess 会就地补全条目（比如知乎全文），要把结果落盘，
     # 否则下次运行还得重抓一遍。注意存的是 merged（全量），不是 visible。
-    store.save(merged)
+    if merged != before or fingerprints_changed or not store.path.exists():
+        store.save(merged)
 
     # 持续归档：把「本轮离开了 state 的条目」追加进 archive/<id>.jsonl。
     # 离开 state = 被 history 挤出窗口（最常见）、或者被新版本取代的旧版本
@@ -310,7 +322,6 @@ def _run_feed(feed_cfg, cfg: Config, bridge: Bridge | None, force: bool = False)
                 print(f"[{feed_cfg.id}] 归档失败：{e}", file=sys.stderr)
 
     output_path = cfg.output_dir / feed_cfg.filename
-    output_path.parent.mkdir(parents=True, exist_ok=True)
     # feed 的订阅地址：既是 RSS 里的 <atom:link rel="self">，也是 WebSub 通知 hub 的 topic
     feed_url = _feed_url(cfg, feed_cfg)
     rss = feed_mod.build_rss(
@@ -320,14 +331,12 @@ def _run_feed(feed_cfg, cfg: Config, bridge: Bridge | None, force: bool = False)
         items=visible,
         self_url=feed_url,
         hub_url=feed_cfg.hub_url or cfg.hub_url,
+        image_url=provider.feed_image(bridge),
     )
-    # 原子替换：并发跑的时候，别的源（比如 ithome 的跨源去重）可能正在读这个文件，
-    # 不能让它读到写了一半的 XML。
-    tmp_path = output_path.with_name(output_path.name + ".tmp")
-    tmp_path.write_text(rss, encoding="utf-8")
-    tmp_path.replace(output_path)
+    changed = feed_mod.write_if_changed(output_path, rss)
     return {
         "path": str(output_path),
+        "changed": changed,
         "total": len(visible),
         "added": added,
         "new_visible": new_visible,
@@ -506,13 +515,16 @@ def main(argv: list[str] | None = None) -> int:
         if cfg.concurrency > 1:
             groups = _feed_groups([f for f in cfg.feeds if f.enabled], types)
             sessions += [
-                _group_session(cfg.session, key, cfg.concurrency)
+                _group_session(cfg.session, name, cfg.concurrency)
                 for key, group in groups.items()
                 if _needs_browser(group[0], types)
+                # 兼容升级前分别以动态页、通知页域名命名的 session。
+                for name in [key] + [urlsplit(f.site_url).netloc.lower() for f in group]
+                if name
             ]
         closed = 0
         left: list[dict] = []
-        for i, session in enumerate(sessions):
+        for i, session in enumerate(dict.fromkeys(sessions)):
             bridge = Bridge(
                 url=cfg.bridge_url, session=session, browser=cfg.browser,
                 stop=stop.is_set,
@@ -571,8 +583,7 @@ def main(argv: list[str] | None = None) -> int:
     groups = _feed_groups(feeds, types)
     concurrency = max(1, min(cfg.concurrency, len(groups)))
 
-    # 同一个站点的源共用一个 Bridge/session、组内串行（见 _group_key）：
-    # 知乎的四个源仍然只用一页，只是不同站点之间才会同时跑。
+    # 同站共用一个 Bridge/session，允许同页预取，导航和后处理仍然串行。
     bridges: dict[str, Bridge] = {}
     if any(_needs_browser(f, types) for f in feeds):
         probe = Bridge(
@@ -601,23 +612,45 @@ def main(argv: list[str] | None = None) -> int:
     interrupted = False
     #: 本轮有新内容的源，抓完汇总成一条 macOS 通知（见文件末尾）
     news: list[str] = []
+    changed = False
+    closed = 0
+    left: list[dict] = []
+
+    def close_group(key: str) -> None:
+        nonlocal closed
+        bridge = bridges.pop(key)
+        count, remaining = bridge.close_session()
+        closed += count
+        left.extend(remaining)
 
     def run_group(key: str, group: list) -> list[tuple]:
         """按组串行抓；返回 [(feed, result, error)]，不抛给线程池。"""
         out: list[tuple] = []
+        pending = []
         for feed_cfg in group:
+            try:
+                pending.append((feed_cfg, _make_provider(feed_cfg, cfg)))
+            except Exception as e:
+                out.append((feed_cfg, None, e))
+        for index, (feed_cfg, provider) in enumerate(pending):
             # 停止信号在两次调用之间生效：要么整源跳过，要么由 bridge 在源内部抛出
             if stop.is_set():
                 out.append((feed_cfg, None, StopRequested()))
                 break
             try:
-                r = _run_feed(feed_cfg, cfg, bridges.get(key), force=args.force)
+                started = time.monotonic()
+                peers = []
+                if index == 0:
+                    peers = [p for _, p in pending[1:] if type(p) is type(provider)]
+                r = _run_feed(feed_cfg, cfg, bridges.get(key), force=args.force,
+                              provider=provider, peers=peers)
             except StopRequested as e:
                 out.append((feed_cfg, None, e))
                 break
             except Exception as e:
                 out.append((feed_cfg, None, e))
             else:
+                r["elapsed"] = time.monotonic() - started
                 out.append((feed_cfg, r, None))
         return out
 
@@ -628,6 +661,10 @@ def main(argv: list[str] | None = None) -> int:
             for key, group in groups.items()
         }
         for fut in as_completed(futures):
+            # 并发组有独立 session，抓完即关，不等其他站点、全文或 hub。
+            key = futures[fut]
+            if close_tabs and concurrency > 1 and key in bridges:
+                close_group(key)
             try:
                 results = fut.result()
             except StopRequested:
@@ -651,6 +688,8 @@ def main(argv: list[str] | None = None) -> int:
                     continue
 
                 extras = [f"共 {r['total']} 条"]
+                if r["added"] != r["new_visible"]:
+                    extras.append(f"抓到 {r['added']} 条新记录")
                 if r["dropped"]:
                     extras.append(f"过滤 {r['dropped']} 条")
                 if r["grouped"]:
@@ -661,21 +700,17 @@ def main(argv: list[str] | None = None) -> int:
                     extras.append(f"{r['suppressed']} 条只改了少量文字，不重发")
                 if r["released"]:
                     extras.append(f"放出上轮扣住的 {r['released']} 条")
-                print(f"[{feed_cfg.id}] 新增 {r['added']} 条"
+                extras.append(f"耗时 {r['elapsed']:.2f}s")
+                print(f"[{feed_cfg.id}] 新增 {r['new_visible']} 条"
                       f"（{'，'.join(extras)}）-> {_short(r['path'])}")
                 if r["archived"]:
                     print(f"    [归档] {r['archived']} 条 -> {_short(r['archive_path'])}")
-                # 有新条目才通知 hub —— hub 收到就来抓 feed 并推给订阅者。
-                # 没有新内容那种常见运行就不打扰它了（通知失败不影响抓取结果）。
-                # derived：本轮没抓到新动态，但 postprocess 自己造了条目（比如攒够
-                # 或过期后兜底合成的图片合集），RSS 也确实变了，同样要通知。
-                # released：上一轮被扣住的、这一轮放出来的（见 _run_feed）。
-                new_count = r["added"] + r["derived"] + r["released"]
-                if new_count:
+                # 编辑、合集、补全也可能改变订阅。仅 state 变化时不唤醒下游。
+                if r["changed"]:
+                    changed = True
                     _notify_hub(feed_cfg, cfg)
-                    # 通知里报的是筛选/合集之后真正进 RSS 的条数（new_visible），
-                    # 不是抓到的原始条数（added）—— 上面那行「新增」是原始条数
-                    if r["new_visible"]:
+                    # 桌面提醒仍只报真正新增的可见内容。
+                    if r["new_visible"] and (r["added"] or r["derived"] or r["released"]):
                         name = feed_cfg.title or feed_cfg.id
                         news.append(f"{name} +{r['new_visible']}")
     except (KeyboardInterrupt, StopRequested):
@@ -699,31 +734,43 @@ def main(argv: list[str] | None = None) -> int:
         # SIGKILL 之前那一发）不该把清理打断，否则标签页就漏在浏览器里了。
         if close_tabs and bridges:
             _mute_signals()
-            closed = 0
-            left: list[dict] = []
             try:
-                for bridge in bridges.values():
-                    c, remaining = bridge.close_session()
-                    closed += c
-                    left.extend(remaining)
+                for key in list(bridges):
+                    close_group(key)
             finally:
                 # 收完把 handler 装回去：此时 stop 已置位，再收到信号就是强制退出 ——
                 # 别让后面发通知（osascript，最长 15s）这段没人杀得动。
                 _setup_signals(stop)
-            if closed:
-                print(f"[清理] 关闭本次打开的 {closed} 个标签页")
-            for tab in left:
-                print(f"[清理] 没关掉，需要手动关：{_tab_label(tab)}", file=sys.stderr)
+        if closed:
+            print(f"[清理] 关闭本次打开的 {closed} 个标签页")
+        for tab in left:
+            print(f"[清理] 没关掉，需要手动关：{_tab_label(tab)}", file=sys.stderr)
 
     if interrupted:
         return 130
+    # run.sh 用独立的标记文件判断是否刷新阅读器，不依赖日志文案或退出码。
+    marker = os.environ.get("LOCAL_RSS_CHANGE_FILE")
+    if changed and marker:
+        try:
+            Path(marker).write_text("1\n", encoding="ascii")
+        except OSError as e:
+            print(f"[刷新] 无法写入更新标记：{e}", file=sys.stderr)
     # 有新内容就发一条 macOS 通知（桌面上一眼看到，不用翻日志）。
     # 汇总成一条：五个源各发一条会刷屏。中断的那次不发 —— 结果不完整。
     if cfg.notify and news:
         subtitle = f"{len(news)} 个源有新内容"
         body = " · ".join(news)
         if notify.send("local_rss", body, subtitle, cfg.notify_app):
-            print(f"[通知] {subtitle}（{body}）")
+            print("[通知] 已发送 macOS 通知")
+    # 日志末尾留一行本轮汇总。报的是和通知同一份内容 —— 筛选/合集/全文之后
+    # 真正进了 RSS 的新条目；通知关着、没发出去、或者根本没新内容时也能翻日志确认。
+    if news:
+        line = f"[本轮] {len(news)} 个源有新内容：{' · '.join(news)}"
+    else:
+        line = "[本轮] 没有新条目进 RSS"
+    if failed:
+        line += f"；{failed} 个源失败"
+    print(line)
     return 1 if failed else 0
 
 

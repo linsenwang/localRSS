@@ -9,6 +9,7 @@ Store 只负责读写这份表，谁往里登记、怎么用由 provider 决定�
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 
@@ -62,8 +63,14 @@ class Store:
         return {i.id for i in self.load()}
 
     def merge(self, new_items: list[Item]) -> tuple[list[Item], int]:
-        """把新条目并入状态；返回（按时间倒序的完整列表，新增条数）。"""
-        existing = {i.id: i for i in self.load()}
+        """保留直接合并并保存的接口。"""
+        items, added = self.merge_items(self.load(), new_items)
+        self.save(items)
+        return items, added
+
+    def merge_items(self, before: list[Item], new_items: list[Item]) -> tuple[list[Item], int]:
+        """复用本轮快照，后处理完成后再保存。隔离可变字段以保留归档原文。"""
+        existing = {i.id: i for i in deepcopy(before)}
         added = 0
         for item in new_items:
             if not item.id:
@@ -89,7 +96,6 @@ class Store:
             existing[item.id] = item
 
         items = sorted(existing.values(), key=sort_key, reverse=True)[: self.history]
-        self.save(items)
         return items, added
 
     def save(self, items: list[Item]) -> None:

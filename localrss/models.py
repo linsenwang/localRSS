@@ -18,6 +18,11 @@ class Item:
     content: str = ""  # RSS description，允许内嵌 HTML
     extra: dict = field(default_factory=dict)
 
+    @property
+    def rss_guid(self) -> str:
+        """对外发布的稳定标识；抓取和归档仍然使用各版本自己的 id。"""
+        return self.extra.get("rss_guid") or self.id
+
     def to_dict(self) -> dict:
         d = {
             "id": self.id,

@@ -170,25 +170,24 @@ wb_status() { "$WEBBRIDGE_BIN" status 2>/dev/null 9>&- || echo '{"running":false
 ensure_webbridge() {
   local status
   status=$(wb_status)
-
-  if ! printf '%s' "$status" | grep -q '"running":true'; then
-    log "WebBridge daemon 未运行，正在启动..."
-    "$WEBBRIDGE_BIN" start >/dev/null 2>&1 9>&- || true
-    local i
-    for i in $(seq 1 15); do
-      sleep 1
-      wb_status | grep -q '"running":true' && break
-    done
+  if printf '%s' "$status" | grep -q '"running":true'; then
+    return 0
   fi
 
-  status=$(wb_status)
-  if ! printf '%s' "$status" | grep -q '"running":true'; then
-    log "错误：WebBridge daemon 启动失败"
-    return 1
-  fi
   # 扩展没连上不在这里拦：浏览器没窗口时扩展会掉线，rss.py 会自己开窗口再等它连上
   # （见 config.yaml 的 bridge.browser）。在这里拦住等于不给它修的机会。
-  return 0
+  log "WebBridge daemon 未运行，正在启动..."
+  "$WEBBRIDGE_BIN" start >/dev/null 2>&1 9>&- || true
+  local i
+  for i in $(seq 1 15); do
+    status=$(wb_status)
+    if printf '%s' "$status" | grep -q '"running":true'; then
+      return 0
+    fi
+    sleep 1
+  done
+  log "错误：WebBridge daemon 启动失败"
+  return 1
 }
 
 ensure_webbridge || exit 1
@@ -220,16 +219,16 @@ refresh_netnewswire() {
 
   write_request() { date +%s > "$request_file"; }
   ask_swiftbar() {
-    open "swiftbar://refreshplugin?name=${plugin_name}" >/dev/null 2>&1 || true
+    open -g "swiftbar://refreshplugin?name=${plugin_name}" >/dev/null 2>&1 || true
   }
   # 插件读到请求文件会立刻删掉；文件还在 = SwiftBar 没把插件跑起来。
   wait_consumed() {
     local i
-    for i in $(seq 1 "$1"); do
+    for i in $(seq 1 "$(($1 * 5))"); do
       [ -f "$request_file" ] || return 0
-      sleep 1
+      sleep 0.2
     done
-    return 1
+    [ ! -f "$request_file" ]
   }
 
   write_request
@@ -242,13 +241,19 @@ refresh_netnewswire() {
 }
 
 # 透传参数：run.sh zhihu-kvxjr369f 等
-"$PYTHON" "$SCRIPT_DIR/rss.py" "$@"
+change_file="$(mktemp "${TMPDIR:-/tmp}/local-rss-changed.XXXXXXXX")" || exit 1
+trap 'rm -f "$change_file"' EXIT
+LOCAL_RSS_CHANGE_FILE="$change_file" "$PYTHON" "$SCRIPT_DIR/rss.py" "$@"
 ec=$?
 
 # 退出码 1 = 部分源失败，但其余源已经写完、hub 也通知过了。这种也要让阅读器
 # 刷新 —— 否则一个源抽风就会把整轮更新挡在阅读器外面。
 if [ "$ec" -eq 0 ] || [ "$ec" -eq 1 ]; then
-  refresh_netnewswire
+  if [ -s "$change_file" ]; then
+    refresh_netnewswire
+  else
+    log "RSS 未变化，跳过 NetNewsWire 刷新"
+  fi
 else
   log "抓取未完成（退出码 ${ec}），跳过 NetNewsWire 刷新"
 fi

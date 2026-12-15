@@ -15,7 +15,7 @@
 #   ./main.sh log [行数]         看最近抓取日志（默认 20 行）
 #   ./main.sh restart|stop|start 控制 pm2 里的定时抓取任务
 #
-# 抓取结束后会让 SwiftBar 插件触发 NetNewsWire 刷新（个别源失败、其余源已
+# RSS 内容变化时会让 SwiftBar 插件触发 NetNewsWire 刷新（个别源失败、其余源已
 # 更新时也会）；需要给 FreshRSS 留拉取时间时用 NNW_REFRESH_DELAY 加等待，
 # 默认 0 秒。
 #

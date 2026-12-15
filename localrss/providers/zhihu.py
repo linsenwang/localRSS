@@ -19,13 +19,54 @@ import time
 from datetime import datetime, timedelta
 from urllib.parse import quote, unquote, urlsplit
 
-from ..bridge import Bridge, same_page
+from ..bridge import Bridge, BridgeError, StopRequested, same_page
+from ..feed import publication_date
 from ..models import Item, sort_key
 from . import register
 from .base import Provider, retry_call
 
 API = "https://www.zhihu.com/api/v3/moments/{token}/activities"
 PROFILE = "https://www.zhihu.com/people/{token}"
+
+#: 源图标用的头像。个人动态源取该用户的头像，通知中心取当前登录账号的头像。
+#: 头像接口和动态列表一样要登录 cookie，所以在**浏览器里**同站 fetch。
+MEMBER_API = (
+    "https://www.zhihu.com/api/v4/members/{token}"
+    "?include=avatar_url,avatar_url_template"
+)
+ME_API = "https://www.zhihu.com/api/v4/me?include=avatar_url,avatar_url_template"
+
+AVATAR_JS = r"""
+(async () => {
+  try {
+    const r = await fetch('__URL__', { credentials: 'include' });
+    const j = await r.json();
+    if (!r.ok || !j || !j.avatar_url) {
+      return { ok: false, status: r.status,
+               error: (j && j.error && j.error.message) || '' };
+    }
+    return { ok: true, avatar_url: j.avatar_url,
+             avatar_url_template: j.avatar_url_template || '' };
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+})()
+"""
+
+#: 同一轮里四个知乎动态源各是一个 provider 实例，头像只取一次就够。
+_AVATAR_CACHE: dict[str, str] = {}
+
+#: 头像 URL 的尺寸后缀。接口给的默认是 `_is`（很小），换成 `xl`（200×200，
+#: NetNewsWire 认这个当源图标，太小会被它忽略）。
+_AVATAR_SIZE_RE = re.compile(r"_(?:xs|s|m|l|xl|hd|is|original)(?=\.[A-Za-z]+(?:\?|$))")
+
+
+def _avatar_size(url: str, template: str = "") -> str:
+    """把头像换成足够大的方图；模板里的 {size} 优先。"""
+    if template and "{size}" in template:
+        return template.replace("{size}", "xl")
+    return _AVATAR_SIZE_RE.sub("_xl", url or template)
+
 
 # ---------- 通知中心 ----------
 #
@@ -804,9 +845,7 @@ def _action(o: dict) -> str:
 def _item_id(o: dict) -> str:
     """时间戳 + 编辑时间 + 内容哈希：稳定、可排序，且不受平台换 ID 影响。
 
-    `updated` 是有意编进来的：内容被编辑后 guid 跟着变，阅读器才会把新版本
-    当成新条目收下来 —— guid 不变的话它不会去刷新已经收过的条目（见 README
-    的「阅读器那一侧的缓存」）。拿不到 updated 的类型（目前只有问题）退回老形式。
+    updated 让本地能识别编辑并重抓新全文。回答对外的 guid 单独保留，见 _prune_edits。
     """
     raw = f"{_action(o)}|{o.get('title', '')}|{_link(o)}"
     created = int(o.get("created") or 0)
@@ -903,7 +942,13 @@ def _notification_item(o: dict, entry: str) -> Item:
 @register
 class ZhihuProvider(Provider):
     type = "zhihu"
+    browser_group = "www.zhihu.com"
+    lightweight_url = "https://www.zhihu.com/robots.txt"
     description = "知乎个人主页动态 / 通知中心（options.mode）"
+
+    #: fetch 时顺手取好的源图标（见 `_member_avatar`），feed_image 直接返回。
+    _image_url = ""
+    _first_page: dict | None = None
 
     @property
     def mode(self) -> str:
@@ -918,6 +963,56 @@ class ZhihuProvider(Provider):
         if self.mode == MODE_NOTIFICATIONS:
             return NOTIFICATIONS_PAGE
         return PROFILE.format(token=self.require("token"))
+
+    def feed_image(self, bridge: Bridge | None) -> str:
+        return self._image_url
+
+    def _avatar_target(self) -> tuple[str, str]:
+        if self.mode == MODE_NOTIFICATIONS:
+            return "me", ME_API
+        token = str(self.require("token"))
+        return f"member:{token}", MEMBER_API.format(token=quote(token, safe=""))
+
+    def _member_avatar(self, bridge: Bridge, first: dict | None = None) -> str:
+        """复用与首页同时取回的头像，失败时只重试头像。"""
+        key, url = self._avatar_target()
+        if key in _AVATAR_CACHE:
+            return _AVATAR_CACHE[key]
+
+        def attempt() -> dict:
+            nonlocal first
+            res, first = first, None
+            if res is None:
+                res = bridge.evaluate(AVATAR_JS.replace("__URL__", url))
+            if not res or not res.get("ok"):
+                detail = (
+                    (res or {}).get("error")
+                    or (res or {}).get("status")
+                    or "接口没有返回头像"
+                )
+                raise RuntimeError(detail)
+            return res
+
+        # 头像只是锦上添花，但输出文件每轮重写：这轮取不到，XML 里的 <image>
+        # 就没了。所以短暂重试两次，别让一次风控把手里的头像弄丢。
+        try:
+            result = retry_call(
+                attempt, attempts=3, delay_s=2, label=f"知乎头像（{key}）"
+            )
+        except StopRequested:
+            raise
+        except Exception as e:
+            print(f"    [头像] 取 {key} 的头像失败：{e}", file=sys.stderr)
+            return ""
+        avatar = _avatar_size(
+            str(result.get("avatar_url") or ""),
+            str(result.get("avatar_url_template") or ""),
+        )
+        if not avatar:
+            return ""
+        avatar = _https(avatar)
+        _AVATAR_CACHE[key] = avatar
+        return avatar
 
     def setup(self, bridge: Bridge) -> None:
         """确保当前标签页在知乎上 —— 同站里已经有页面就直接复用，不切页。
@@ -942,10 +1037,19 @@ class ZhihuProvider(Provider):
         page = bridge.current_page()
         current = str(page.get("href") or "")
         if page.get("host") == "www.zhihu.com":
+            self._lightweight = same_page(current, self.lightweight_url)
+            if self._lightweight and not self.opt("lightweight", True):
+                self._setup_regular(bridge)
+                return
             if not same_page(current, expected):
                 _note_page_reuse(bridge, current)
             return
-        bridge.ensure_tab(expected, group_title=self.opt("group_title"))
+        if not self._try_lightweight(bridge):
+            self._setup_regular(bridge)
+
+    def _setup_regular(self, bridge: Bridge) -> None:
+        super()._setup_regular(bridge)
+        expected = self.page_url()
         if self._settle(bridge, expected, PAGE_SETTLE_S) is None:
             print(f"    [标签页] 当前标签页还没落到 {expected}，重新打开", file=sys.stderr)
             self._goto(bridge, expected)
@@ -980,7 +1084,70 @@ class ZhihuProvider(Provider):
                 return current
         return bridge.evaluate("location.href") or ""
 
+    def _first_url(self) -> str:
+        if self.mode == MODE_NOTIFICATIONS:
+            limit = int(self.opt("limit", 20))
+            return f"{NOTIFICATIONS_API}?limit={limit}&offset=0&entry_name={self.entry_name()}"
+        return API.format(token=quote(str(self.require("token")), safe="")) + "?offset=0&page_num=1"
+
+    def _with_avatar(self, code: str) -> str:
+        key, avatar_url = self._avatar_target()
+        if key in _AVATAR_CACHE:
+            return code
+        avatar = AVATAR_JS.replace("__URL__", avatar_url)
+        return (
+            f"(async () => {{ {PAGE_CHECK_JS} "
+            f"const [list, avatar] = await Promise.all([{code}, {avatar}]);"
+            "return {...list, avatar}; })()"
+        )
+
+    def prefetch(self, bridge: Bridge, peers: list[ZhihuProvider]) -> None:
+        """先发较慢的通知请求，同页最多同时取两个源的首页。只缓存成功结果。"""
+        jobs = []
+        for provider in [self, *peers]:
+            try:
+                if not provider.opt("prefetch", True) or int(provider.opt("max_pages", 5)) < 1:
+                    continue
+                if self._lightweight and not provider.opt("lightweight", True):
+                    continue
+                notifications = provider.mode == MODE_NOTIFICATIONS
+                template = NOTIFICATIONS_EXTRACT_JS if notifications else EXTRACT_JS
+                code = template.replace("'__URL__'", json.dumps(provider._first_url()))
+                code = provider._with_avatar(code.replace("__PAGE_CHECK__", PAGE_CHECK_JS))
+                jobs.append((provider, notifications, code))
+            except (ValueError, TypeError):
+                # 配置错误交给该源自己的 fetch 报告，不连累同组其他源。
+                continue
+        if len(jobs) < 2:
+            return
+        jobs.sort(key=lambda job: not job[1])
+        tasks = ",".join(f"() => ({code})" for _, _, code in jobs)
+        script = """
+        (async () => {
+          const tasks = [__TASKS__], results = [];
+          let next = 0;
+          async function worker() {
+            while (next < tasks.length) {
+              const i = next++;
+              results[i] = await tasks[i]();
+            }
+          }
+          await Promise.all([worker(), worker()]);
+          return results;
+        })()
+        """.replace("__TASKS__", tasks)
+        try:
+            results = bridge.evaluate(script)
+        except BridgeError as e:
+            print(f"    [知乎] 预取失败，改为逐个抓取：{e}", file=sys.stderr)
+            return
+        if isinstance(results, list) and len(results) == len(jobs):
+            for (provider, _, _), result in zip(jobs, results):
+                if isinstance(result, dict) and result.get("ok"):
+                    provider._first_page = result
+
     def fetch(self, bridge: Bridge, known_ids: set[str]) -> list[Item]:
+        self._image_url = ""
         if self.mode == MODE_NOTIFICATIONS:
             return self._fetch_notifications(bridge, known_ids)
         return self._fetch_activities(bridge, known_ids)
@@ -989,7 +1156,7 @@ class ZhihuProvider(Provider):
 
     def _fetch_activities(self, bridge: Bridge, known_ids: set[str]) -> list[Item]:
         max_pages = int(self.opt("max_pages", 5))
-        url = API.format(token=self.require("token")) + "?offset=0&page_num=1"
+        url = self._first_url()
         items: list[Item] = []
         attempts = int(self.opt("list_retries", 2)) + 1
         delay_s = float(self.opt("list_retry_delay_s", 15))
@@ -1019,9 +1186,8 @@ class ZhihuProvider(Provider):
 
     def _fetch_notifications(self, bridge: Bridge, known_ids: set[str]) -> list[Item]:
         entry = self.entry_name()
-        limit = int(self.opt("limit", 20))
         max_pages = int(self.opt("max_pages", 5))
-        url = f"{NOTIFICATIONS_API}?limit={limit}&offset=0&entry_name={entry}"
+        url = self._first_url()
         items: list[Item] = []
         attempts = int(self.opt("list_retries", 2)) + 1
         delay_s = float(self.opt("list_retry_delay_s", 15))
@@ -1067,12 +1233,22 @@ class ZhihuProvider(Provider):
                     template: str = EXTRACT_JS,
                     label: str = "知乎动态") -> dict:
         """抓一页列表。失败抛异常，由 retry_call 决定要不要重来。"""
-        code = template.replace("__URL__", url).replace("__PAGE_CHECK__", PAGE_CHECK_JS)
+        if page == 1 and self._first_page is not None:
+            result, self._first_page = self._first_page, None
+            _clear_cookie_deadline(bridge)
+            self._image_url = self._member_avatar(bridge, result.pop("avatar", None))
+            return result
+        list_code = template.replace("'__URL__'", json.dumps(url)).replace("__PAGE_CHECK__", PAGE_CHECK_JS)
+        code = self._with_avatar(list_code) if page == 1 else list_code
+        first_avatar = None
         deadline = _cookie_deadline(bridge)
         repairs = 0
         result = None
         while True:
-            result = bridge.evaluate(code)
+            result = self._evaluate_list(bridge, code)
+            if result and "avatar" in result:
+                first_avatar = result.pop("avatar")
+                code = list_code  # 登录态恢复期间只重试列表
             if not result or result.get("ok"):
                 _clear_cookie_deadline(bridge)
                 break
@@ -1107,6 +1283,8 @@ class ZhihuProvider(Provider):
             if result and result.get("no_cookie"):
                 detail = f"{detail}；请在浏览器里确认知乎还登着（或用 ./main.sh clean 后重跑）"
             raise RuntimeError(f"知乎接口返回异常（{label}第 {page} 页）: {detail}")
+        if page == 1:
+            self._image_url = self._member_avatar(bridge, first_avatar)
         return result
 
     def _to_item(self, o: dict) -> Item:
@@ -1143,6 +1321,17 @@ class ZhihuProvider(Provider):
         )
 
     def postprocess(self, items: list[Item], bridge: Bridge) -> list[Item]:
+        # 上一轮在正文里标的 ＋/－ 记号先还原成干净正文：去重、编辑幅度、关键词
+        # 过滤都只看原文。最后再按 extra.edit_base 重新标注（见 _annotate_edit）。
+        for item in items:
+            clean = item.extra.get("edit_clean")
+            if clean:
+                if _answer_id(item):
+                    # 老版差异标注可能截短正文或去掉图片，直接恢复完整 HTML。
+                    item.extra.pop("edit_clean")
+                else:
+                    item._annotated = item.content
+                item.content = clean
         items = super().postprocess(items, bridge)
         if self.mode == MODE_NOTIFICATIONS:
             # 通知是平台生成的一条条记录：没有正文可补、也没有「同一条内容换个
@@ -1153,6 +1342,8 @@ class ZhihuProvider(Provider):
         # 所以每次跑都统一过一遍。幂等，重复跑没有副作用。
         for item in items:
             item.content = _strip_noscript(item.content)
+        if self.opt("dedupe_by_content", True):
+            items = self._answer_candidates(items)
         # 同一条内容出现多个版本（updated 不同）时，这些条目先不过正文去重 ——
         # 编辑可能发生在接口摘要之外，两版的摘要往往一模一样，交给正文去重会直接
         # 把新版本吞掉，`_prune_edits` 就没机会比全文。先去重再补全文，最后补一次。
@@ -1173,9 +1364,7 @@ class ZhihuProvider(Provider):
             )
         if self.opt("fulltext", True):
             items = self._enrich_fulltext(items, bridge)
-        # 全文到手后再判编辑幅度：要比的是整篇可见文字，不是接口给的那半截摘要。
-        # 「只改了几个字」的版本不进 RSS，旧版本被新版本取代的从 state 里清掉。
-        # 没开全文时 compare 为假，这里退回老行为（新版直接发、旧版清掉）。
+        # 回答等新版全文到手后静默替换，文章等其他类型继续比较编辑幅度。
         items = self._prune_edits(items)
         # 这轮被压下、留在 state 里但不出现在 RSS 的条数（cli 从「过滤掉」里减掉）。
         # 按 state 里现有的标记数，不是「本轮新压下几条」—— 压下的版本会一直留到
@@ -1199,7 +1388,7 @@ class ZhihuProvider(Provider):
             #
             # max_fulltext_per_run <= 0 是「全文这功能关掉」的意思（见 _enrich_fulltext），
             # 那种情况没有「补完再发」可言，照旧直接发摘要。
-            if int(self.opt("max_fulltext_per_run", 10)) > 0:
+            if int(self.opt("max_fulltext_per_run", 30)) > 0:
                 all_items = items
                 self.held_ids = {
                     i.id for i in all_items if not _publishable(i)
@@ -1215,8 +1404,16 @@ class ZhihuProvider(Provider):
                     items = [i for i in all_items if i.id not in self.held_ids]
                     print(f"    [全文] {len(self.held_ids)} 条全文还没到手，"
                           f"本轮先不发（补上再发）")
-        # 版本定下来之后再按正文去重一次：同一篇回答的「回答了问题 / 收藏了
-        # 回答」是两条动态、两个身份，各留一版之后正文会撞在一起，正常只留一条。
+        # 同一篇内容换个动作又出现一次（回答了问题 / 收藏了回答）：正文指纹认不出
+        # 它们时按链接兜底（见 _dedupe_twins）。
+        if self.opt("dedupe_by_content", True):
+            items = _dedupe_twins(
+                items,
+                seen=self.seen_content,
+                published=self.published_content,
+                on_drop=self.note_drop,
+            )
+        # 对第一轮跳过的版本做最终去重，同时把指纹的归属转给新版。
         if versions and self.opt("dedupe_by_content", True):
             items, self.published_content = _dedupe_by_content(
                 items,
@@ -1225,6 +1422,16 @@ class ZhihuProvider(Provider):
                 on_drop=self.note_drop,
                 ignore_owner=True,
             )
+        # 同一回答改了摘要后可能只剩另一条收藏动态。按回答 ID 补一份记忆，
+        # 沿用正文指纹的保留期。只登记最终可见的版本，不登记正在等全文的候选。
+        if self.published_content is not None and float(self.opt("dedupe_memory_days", 45)) > 0:
+            now = datetime.now().isoformat(timespec="seconds")
+            for item in items:
+                answer = _answer_id(item)
+                if answer:
+                    key = f"answer:{answer}"
+                    first = _seen_time(self.published_content.get(key)) or now
+                    self.published_content[key] = f"{first}|{item.id}"
         # 公式换成公式图（见 _fix_math 的说明）、空壳链接卡片补上标题（见
         # _fix_link_cards 的说明）。这两个和全文一样，存量条目的 content 是抓下来
         # 那一刻存进 state 的，改抓取逻辑清不掉老内容，所以每轮统一过一遍，幂等。
@@ -1233,18 +1440,77 @@ class ZhihuProvider(Provider):
         for item in items:
             item.content = _fix_math(item.content)
             item.content = _fix_link_cards(item.content)
+        # 编辑标注：就在正文原位置标出改动（＋整段新增 / －整段删除 /
+        # 〔－旧〕〔＋新〕段内小改），不单独提到开头 —— 读者要的是上下文。
+        # 放在最最后：记号不该参与去重、编辑幅度、公式/卡片这些处理。
+        for item in items:
+            base = item.extra.pop("edit_base", None)
+            if base is not None:
+                item.extra["edit_clean"] = item.content
+                item._annotated = _annotate_edit(base, item.content)
+            elif item.extra.get("edit_clean"):
+                item.extra["edit_clean"] = item.content
+            annotated = getattr(item, "_annotated", None)
+            if annotated:
+                item.content = annotated
         return items
 
     # ---------- 编辑 ----------
+
+    def _answer_candidates(self, items: list[Item]) -> list[Item]:
+        """每个回答只比较已发布版和最新候选版，避免把收藏、赞同也各比一次。"""
+        seen = _prune_seen(self.seen_content, self.opt("dedupe_memory_days", 45))
+        owners = {_seen_owner(v) for v in seen.values()}
+        groups: dict[str, list[Item]] = {}
+        for item in items:
+            answer = _answer_id(item)
+            if answer:
+                groups.setdefault(answer, []).append(item)
+
+        hidden = set()
+        for answer, group in groups.items():
+            owner = _seen_owner(seen.get(f"answer:{answer}"))
+            if owner and not any(i.id == owner for i in group):
+                for item in group:
+                    hidden.add(item.id)
+                    self.note_drop(item, "同一回答已发布过（跨窗口去重）")
+                continue
+            # 首选曾经进入 RSS 的 guid。旧数据可能没有指纹，退回已锁定的全文。
+            previous = [
+                i for i in group
+                if not i.extra.get("edit_suppressed") and not i.extra.get("held")
+                and (i.id in owners or i.extra.get("rss_guid") or _has_fulltext(i))
+            ]
+            published = max(previous, key=lambda i: (
+                i.id == owner, bool(i.extra.get("rss_guid")), i.id in owners,
+                _revision(i), -sort_key(i)
+            ), default=None)
+            # 相同更新时间只需一份正文。优先延续已发布的动作，避免仅因收藏
+            # 换了 guid；若此前没有发布，照旧选时间最早的动态。
+            latest = max(group, key=lambda i: (
+                _revision(i), i is published,
+                bool(published and i.extra.get("verb") == published.extra.get("verb")),
+                _has_fulltext(i), -sort_key(i),
+            ))
+            latest.extra.pop("edit_suppressed", None)
+            for item in group:
+                if item is published or item is latest:
+                    continue
+                hidden.add(item.id)
+                if _revision(item) < _revision(latest) and item.extra.get("edit_suppressed"):
+                    self.pruned_ids.add(item.id)
+                else:
+                    self.note_drop(item, "同一回答的重复动作或旧版本")
+        return [i for i in items if i.id not in hidden]
 
     def _prune_edits(self, items: list[Item]) -> list[Item]:
         """挑出同一条内容里该进 RSS 的那一版。
 
         动态接口只返回内容的**当前版本**（带 updated），所以一条回答被编辑之后，
-        state 里会同时留着旧版本（旧 id）和新版本。按「同一条内容的身份」
-        （链接 + 动作，见 `_identity`）分组后：
+        state 里会同时留着旧版本（旧 id）和新版本。按内容身份分组后：
 
-        - 新版本改动**够大**：发新版本，旧版本从 state 里清掉（`pruned_ids`）。
+        - 回答：保留原 guid 和时间，全文到手才原位更新，不产生新提醒。
+        - 其他类型改动**够大**：发新版本，旧版本从 state 里清掉（`pruned_ids`）。
         - 新版本**只改了几个字**（默认 ≤ 50 字且 ≤ 正文的 5%，见 `_edit_chars`）：
           不重发，新版本留在 state 里（标 `edit_suppressed`）等下一次编辑再比。
         - 更早的多个版本一律清掉：每个身份最多留「已发布的一版 + 最新的被压下的一版」。
@@ -1259,24 +1525,23 @@ class ZhihuProvider(Provider):
 
         groups: dict[tuple[str, str], list[Item]] = {}
         for item in items:
-            key = _identity(item)
+            key = _identity(item, combine_answers=self.opt("dedupe_by_content", True))
             if key:
                 groups.setdefault(key, []).append(item)
 
         chars_limit = int(self.opt("edit_ignore_chars", 50))
         ratio_limit = float(self.opt("edit_ignore_ratio", 0.05))
-        # 没开全文 / 全文配额为 0 时手里只有接口给的半截摘要，比出来的改动量不可信，
-        # 退回老行为：新版本来就发、旧版本清掉。
+        # 没开全文或配额为零时，直接使用摘要。
         compare = (
             bool(self.opt("fulltext", True))
-            and int(self.opt("max_fulltext_per_run", 10)) > 0
+            and int(self.opt("max_fulltext_per_run", 30)) > 0
         )
         dropped: set[str] = set()
 
         for group in groups.values():
             if len(group) < 2:
                 continue
-            group.sort(key=lambda i: int(i.extra.get("updated") or 0), reverse=True)
+            group.sort(key=_revision, reverse=True)
             newest = group[0]
             older = group[1:]
             # 阅读器里那一版 = 比 newest 早、且没被「改得太少」压下的最新一版。
@@ -1284,6 +1549,21 @@ class ZhihuProvider(Provider):
             published = next(
                 (i for i in older if not i.extra.get("edit_suppressed")), None
             )
+
+            if _answer_id(newest):
+                if compare and not _publishable(newest):
+                    # 失败时仍展示已经发过的完整版本，候选版留给下一轮。
+                    continue
+                if published is not None and not published.extra.get("held"):
+                    newest.extra["rss_guid"] = published.rss_guid
+                    date = publication_date(published)
+                    if date:
+                        newest.extra["rss_pubdate"] = date.isoformat()
+                    # 上次等待补全的是一次编辑，不是第一次发布。
+                    newest.extra.pop("held", None)
+                newest.extra.pop("edit_suppressed", None)
+                dropped.update(i.id for i in older)
+                continue
 
             if newest.extra.get("edit_suppressed") or published is None:
                 # 这版上一轮就判过「改得太少」，或者没有可比的已发布版本：
@@ -1308,6 +1588,9 @@ class ZhihuProvider(Provider):
                     else:
                         print(f"    [编辑] {_first_line(newest.title, 40)}："
                               f"改了 {changed} 字，发新版本")
+                        # 记下旧版正文，等公式/链接卡片都处理完，再把新旧两版
+                        # 的差异就地标进正文（见 _annotate_edit）。
+                        newest.extra["edit_base"] = published.content
                         for old in older:
                             dropped.add(old.id)
                         continue
@@ -1352,15 +1635,15 @@ class ZhihuProvider(Provider):
             i for i in items
             if not _has_fulltext(i) and not i.extra.get("no_fulltext")
         ]
-        budget = int(self.opt("max_fulltext_per_run", 10))
+        budget = int(self.opt("max_fulltext_per_run", 30))
 
-        if pending:
-            print(f"    [全文] 待补 {len(pending)} 篇，本次最多处理 {budget} 篇")
         if budget <= 0:
             # 配额关掉了（0）：那就没有「补完再发」这回事，照旧直接发摘要。
             return items
-        todo = pending[:budget]
-        for n, item in enumerate(todo, 1):
+        # 回答、收藏、编辑可能同时指向同一页面。网页只返回当前正文，
+        # 在本批待补条目间共享一次请求；已锁定的旧版本不参与，仍用于比较编辑。
+        todo: dict[tuple[str, str, str], list[Item]] = {}
+        for item in pending[:budget]:
             item_type = item.extra.get("type", "")
             item_id = _id_from_link(item.link)
             # 连页面都定位不了的：type 不在选择器表里（知乎又出了新类型），或者根本
@@ -1373,23 +1656,25 @@ class ZhihuProvider(Provider):
                 print(f"    [全文] {item_type or '(无类型)'} {item_id or '(无链接)'} "
                       f"没有可用的页面选择器，取不到全文，照摘要发（不再重试）")
                 continue
+            todo.setdefault((item_type, _web_link(item.link), item_id), []).append(item)
+
+        if todo:
+            print(f"    [全文] 待补 {len(pending)} 条，本次请求 {len(todo)} 个页面")
+        for n, ((item_type, url, item_id), group) in enumerate(todo.items(), 1):
             try:
-                # 「添加了问题」这类条目的链接是 api.zhihu.com 的接口地址，
-                # 浏览器要去网页版才有内容（见 _web_link）。
-                body = self._fulltext_with_retry(
-                    bridge, item_type, _web_link(item.link), item_id
-                )
+                body = self._fulltext_with_retry(bridge, item_type, url, item_id)
+            except StopRequested:
+                raise
             except Exception as e:
                 # 不标记：下一轮接着补（正文还是半截，所以这一轮不发）。
                 print(f"    [全文] 失败 {item_type}/{item_id}: {e}", file=sys.stderr)
             else:
-                if body:
-                    item.content = _rebuild_content(item.content, body)
-                # 抓到空正文也算处理过了（问题本来就可能没有描述），
-                # 否则这条会一直挂在「待补」里，每轮重抓一遍。
-                item.extra["fulltext"] = True
-                # 告诉 Store：这条的 content 已经是最终版，别被重新渲染的摘要覆盖
-                item.extra["content_locked"] = True
+                for item in group:
+                    if body:
+                        item.content = _rebuild_content(item.content, body)
+                    # 问题本来就可能没有描述，空正文也算完成。
+                    item.extra["fulltext"] = True
+                    item.extra["content_locked"] = True
                 got = f"{len(body)} 字符" if body else "页面没有正文"
                 print(f"    [全文] {n}/{len(todo)} {item_type} {item_id} ({got})")
             if n < len(todo):
@@ -1404,6 +1689,8 @@ class ZhihuProvider(Provider):
         for attempt in range(max_retries + 1):
             try:
                 return self._fulltext(bridge, item_type, url, item_id)
+            except StopRequested:
+                raise
             except RuntimeError:
                 if attempt >= max_retries:
                     raise
@@ -1414,6 +1701,8 @@ class ZhihuProvider(Provider):
             # 想法优先走 API：页面会随机重定向到别的想法，而 API 返回结构化内容块
             try:
                 return self._pin_api(bridge, item_id)
+            except StopRequested:
+                raise
             except RuntimeError:
                 pass
         # 同源页面先直取 HTML（见 _fetch_page_js）：比整页导航快一个数量级。
@@ -1549,12 +1838,21 @@ def _dedup_key(item: Item) -> str | None:
     return key
 
 
-def _identity(item: Item) -> tuple[str, str] | None:
-    """同一条内容的身份：链接 + 动作。
+def _answer_id(item: Item) -> str:
+    if item.extra.get("type") != "answer":
+        return ""
+    match = re.search(r"/answer/(\d+)", item.link or "")
+    return match.group(1) if match else ""
 
-    编辑只会换版本、不会换动词；同一篇回答的「回答了问题 / 收藏了回答」动作不同，
-    本来就是两条动态，所以这对孪生不算同一个身份、不会互相取代。
-    """
+
+def _revision(item: Item) -> int:
+    return int(item.extra.get("updated") or 0)
+
+
+def _identity(item: Item, combine_answers: bool = True) -> tuple[str, str] | None:
+    """回答按回答 ID 合并动作；其他类型保持原来的链接 + 动作。"""
+    if combine_answers and (answer := _answer_id(item)):
+        return ("answer", answer)
     if not item.link:
         return None
     return (item.link, str(item.extra.get("verb") or ""))
@@ -1583,6 +1881,136 @@ def _edit_chars(old: str, new: str) -> int:
         for tag, i1, i2, j1, j2 in sm.get_opcodes()
         if tag != "equal"
     )
+
+
+_BLOCK_RE = re.compile(
+    r"<p\b[^>]*>.*?</p>|<blockquote\b[^>]*>.*?</blockquote>"
+    r"|<figure\b[^>]*>.*?</figure>|<h[1-6]\b[^>]*>.*?</h[1-6]>",
+    re.S | re.I,
+)
+
+
+def _plain_text(content: str) -> str:
+    """一段 HTML 的可见文字：去掉图片和标签，空白压成一个空格。"""
+    text = re.sub(r"<img\b[^>]*>", "", content or "", flags=re.I)
+    text = re.sub(r"<[^>]+>", "", text)
+    return re.sub(r"\s+", " ", html.unescape(text)).strip()
+
+
+def _blocks(content: str) -> list[tuple[str, str, str]]:
+    """正文切成块：[(匹配用的文字, 展示用的文字, 原始 HTML)]。
+
+    按块比而不是按字比：知乎的编辑常常是整段新增/搬位置，逐字 diff 会把一段
+    没动的话拆成一堆碎片，反而看不出改了什么。块与块之间没被选择器覆盖的
+    HTML（表格之类）也当成一块留着 —— 标注版正文是拿这些块拼回去的，漏一块
+    就等于把那段内容删了。
+    """
+    text = content or ""
+    blocks: list[tuple[str, str, str]] = []
+    pos = 0
+    for m in _BLOCK_RE.finditer(text):
+        if m.start() > pos:
+            gap = text[pos:m.start()]
+            if gap.strip():
+                blocks.append((_edit_text(gap), _plain_text(gap), gap))
+        raw = m.group(0)
+        blocks.append((_edit_text(raw), _plain_text(raw), raw))
+        pos = m.end()
+    tail = text[pos:]
+    if tail.strip():
+        blocks.append((_edit_text(tail), _plain_text(tail), tail))
+    return blocks
+
+
+def _mark(block: str, mark: str) -> str:
+    """把记号插在块的开头（开标签之后），原有 HTML 不动。"""
+    return re.sub(r"^(\s*<[a-zA-Z][^>]*>)",
+                  lambda m: m.group(1) + mark, block, count=1)
+
+
+def _diff_para(old_text: str, new_text: str, context: int = 40) -> str:
+    """单个段落内的逐字差异，用纯文本记号标出来。
+
+    不靠颜色：RSS 阅读器基本都会把 inline style 洗掉，`－` / `＋` 和 `〔…〕`
+    这类记号即使标签被拆光了也还在。两侧没动的部分只在改动点附近留一点上下文。
+    """
+    sm = difflib.SequenceMatcher(None, old_text, new_text, autojunk=False)
+    ops = sm.get_opcodes()
+    parts: list[str] = []
+    for n, (tag, i1, i2, j1, j2) in enumerate(ops):
+        if tag != "equal":
+            if tag in ("delete", "replace") and i1 < i2:
+                parts.append("〔－" + html.escape(old_text[i1:i2]) + "〕")
+            if tag in ("insert", "replace") and j1 < j2:
+                parts.append("〔＋" + html.escape(new_text[j1:j2]) + "〕")
+            continue
+        seg = new_text[j1:j2]
+        if not seg:
+            continue
+        if len(seg) <= context * 2 + 1:
+            parts.append(html.escape(seg))
+        elif n == 0:
+            parts.append("…" + html.escape(seg[-context:]))
+        elif n == len(ops) - 1:
+            parts.append(html.escape(seg[:context]) + "…")
+        else:
+            parts.append(html.escape(seg[:context]) + "…"
+                         + html.escape(seg[-context:]))
+    return "<p>" + "".join(parts) + "</p>"
+
+
+def _annotate_edit(old: str, new: str) -> str:
+    """把新旧两版的差异就地标进新版正文，返回可以直接发出去的正文。
+
+    不单独把差异提到开头：那样读者看不到上下文。这里按段落块对齐，保持原文
+    顺序和位置：
+
+    - 没动的块：原样保留（链接、图片、公式都在）；
+    - 新增的块：在块首插入 `＋`；
+    - 删除的块：在原位置保留旧块，块首插入 `－`；
+    - 只改了一点的段：整段换成带 `〔－旧〕〔＋新〕` 记号的文字（这一段的行内
+      格式会丢，换来的是能看清具体改了哪几个字）。
+
+    全部是纯文本记号，不依赖 style —— RSS 阅读器洗掉样式也照样看得懂。
+    比较的是**可见文字**：图片地址每轮都可能变，掺进来会满屏都是「改了」。
+    """
+    old_blocks = _blocks(old)
+    new_blocks = _blocks(new)
+    if not old_blocks or not new_blocks:
+        return new
+    old_keys = [b[0] for b in old_blocks]
+    new_keys = [b[0] for b in new_blocks]
+    if old_keys == new_keys:
+        return new
+
+    sm = difflib.SequenceMatcher(None, old_keys, new_keys, autojunk=False)
+    out: list[str] = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            out.extend(b[2] for b in new_blocks[j1:j2])
+            continue
+        if tag == "insert":
+            out.extend(_mark(b[2], "＋") for b in new_blocks[j1:j2])
+            continue
+        if tag == "delete":
+            out.extend(_mark(b[2], "－") for b in old_blocks[i1:i2])
+            continue
+        # replace：同一位置的新旧两段配成一对，段内逐字标；配不上的整段列。
+        pairs = min(i2 - i1, j2 - j1)
+        for p in range(pairs):
+            old_b = old_blocks[i1 + p]
+            new_b = new_blocks[j1 + p]
+            ratio = difflib.SequenceMatcher(
+                None, old_b[0], new_b[0], autojunk=False
+            ).ratio()
+            if old_b[1] and new_b[1] and ratio >= 0.5:
+                out.append(_diff_para(old_b[1], new_b[1]))
+            else:
+                out.append(_mark(old_b[2], "－"))
+                out.append(_mark(new_b[2], "＋"))
+        out.extend(_mark(b[2], "－") for b in old_blocks[i1 + pairs:i2])
+        out.extend(_mark(b[2], "＋") for b in new_blocks[j1 + pairs:j2])
+    return "".join(out)
 
 
 def _edit_versions(items: list[Item]) -> set[str]:
@@ -1703,6 +2131,58 @@ def _dedupe_by_content(
         kept.append(item)
 
     return sorted(kept, key=sort_key, reverse=True), published
+
+
+def _dedupe_twins(
+    items: list[Item],
+    seen: dict[str, str] | None = None,
+    published: dict[str, str] | None = None,
+    on_drop=None,
+) -> list[Item]:
+    """同一个链接只留一条动态。
+
+    同一条回答会以「回答了问题」和「收藏了回答」两条动态出现。正常情况下正文指纹
+    一样（见 `_dedupe_by_content`），但指纹是在摘要阶段算的、算出来就粘在条目上
+    （见 `_dedup_key`）：作者要是在两条动态被抓到之间改了正文，一条粘着改之前的
+    摘要、另一条粘着改之后的，指纹就再也对不上，同一篇会被发两遍。链接不会变，
+    到这一步同一链接的必然是同内容的孪生（同动作的多个版本已经由 `_prune_edits`
+    收掉），所以按链接再兜一次底。
+
+    留哪条：优先留**本轮之前就发过**的那条（`seen` 里记的 owner）—— 阅读器里
+    已经有它的 guid，换成另一条等于老条目留着、新条目又收一遍；都没发过就留发布
+    时间早的（单条内容的生命周期更长）。
+    """
+    owners = {_seen_owner(v) for v in (seen or {}).values()}
+    groups: dict[str, list[Item]] = {}
+    kept = [i for i in items if not i.link]
+    for item in items:
+        if item.link:
+            groups.setdefault(item.link, []).append(item)
+
+    for group in groups.values():
+        if len(group) < 2:
+            kept.extend(group)
+            continue
+        group.sort(key=lambda i: (i.id not in owners, sort_key(i)))
+        kept.append(group[0])
+        for other in group[1:]:
+            if on_drop is not None:
+                on_drop(other, "与同一链接的另一条动态重复（回答了问题 / 收藏了回答）")
+            _forget_owner(published, other)
+    return sorted(kept, key=sort_key, reverse=True)
+
+
+def _forget_owner(published: dict[str, str] | None, item: Item) -> None:
+    """把没进 feed 的孪生条目从指纹表里摘掉。
+
+    不摘的话下一轮它会以「发布者」的身份留在表里，`_dedupe_twins` 就分不清谁才
+    真的发过（两条都成了 owner），又退回按时间挑。
+    """
+    if not published:
+        return
+    key = _dedup_key(item)
+    if key and _seen_owner(published.get(key)) == item.id:
+        published.pop(key, None)
 
 
 def _first_line(s: str, limit: int = 60) -> str:

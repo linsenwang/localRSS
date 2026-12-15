@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from datetime import datetime
 from email.utils import format_datetime
+from pathlib import Path
 from xml.sax.saxutils import escape
 
 from .models import Item
@@ -33,6 +34,39 @@ def _rfc822(dt: datetime | None) -> str | None:
     if dt.tzinfo is None:
         dt = dt.astimezone()  # 视作本地时间
     return format_datetime(dt)
+
+
+def _stable_header(header: bytes) -> bytes:
+    """忽略构建时间和知乎同一头像轮换的 CDN 域名。正文仍逐字节比较。"""
+    header = re.sub(rb"<lastBuildDate>[^<]*</lastBuildDate>", b"", header, count=1)
+    return re.sub(rb"(<image>\n<url>https://)pic[0-9ax]+\.zhimg\.com/",
+                  rb"\1pic.zhimg.com/", header, count=1)
+
+
+def write_if_changed(path: Path, rss: str) -> bool:
+    """只有订阅内容发生变化时才原子替换，保留未变化文件的 Last-Modified。"""
+    data = rss.encode("utf-8")
+    try:
+        old = path.read_bytes()
+    except FileNotFoundError:
+        pass
+    else:
+        old_header, _, old_body = old.partition(b"<item>")
+        header, _, body = data.partition(b"<item>")
+        if old_body == body and _stable_header(old_header) == _stable_header(header):
+            return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(data)
+    tmp.replace(path)
+    return True
+
+
+def publication_date(item: Item) -> datetime | None:
+    """静默更新沿用首次对外展示的时间，避免旧文在阅读器里重新置顶。"""
+    if item.extra.get("rss_pubdate"):
+        return datetime.fromisoformat(item.extra["rss_pubdate"])
+    return _updated_at(item) or item.published
 
 
 def _updated_at(item: Item) -> datetime | None:
@@ -64,6 +98,7 @@ def build_rss(
     self_url: str = "",
     hub_url: str = "",
     language: str = "zh-CN",
+    image_url: str = "",
 ) -> str:
     out: list[str] = [
         '<?xml version="1.0" encoding="UTF-8"?>',
@@ -85,6 +120,15 @@ def build_rss(
     # 自己的回调地址注册到这个 hub，之后我们 ping 一次 hub，它就来抓 feed 并推给订阅者。
     if hub_url:
         out.append(f'<atom:link href="{_esc(hub_url)}" rel="hub"/>')
+    # 源图标（NetNewsWire 7.0.5+ 会拿它当 feed 头像）。<title>/<link> 是 RSS 规范
+    # 要求必填的，阅读器实际只用 <url>。不写的话阅读器会去抓站点首页找图标，
+    # 知乎首页那个抓不到，四个人的源就都成了空白/地球。
+    if image_url:
+        out.append("<image>")
+        out.append(f"<url>{_esc(image_url)}</url>")
+        out.append(f"<title>{_esc(title)}</title>")
+        out.append(f"<link>{_esc(link)}</link>")
+        out.append("</image>")
 
     for item in items or []:
         out.append("<item>")
@@ -93,12 +137,12 @@ def build_rss(
             out.append(f"<link>{_esc(item.link)}</link>")
         if item.author:
             out.append(f"<dc:creator>{_esc(item.author)}</dc:creator>")
-        out.append(f'<guid isPermaLink="false">{_esc(item.id)}</guid>')
+        out.append(f'<guid isPermaLink="false">{_esc(item.rss_guid)}</guid>')
         # pubDate 取「原发布时间」和「内容最后编辑时间」里较晚的那个：阅读器大多按
         # 它排序和提醒，编辑过的条目还用原发布时间的话，新版本收下来也埋在原来的
         # 位置里，等于白收。注意 feed 里条目的**顺序**、`history` 裁剪、去重
         # 「留早的那条」仍然按 `item.published` 走，两者不必一致 —— 见 models.sort_key。
-        published = _rfc822(_updated_at(item) or item.published)
+        published = _rfc822(publication_date(item))
         if published:
             out.append(f"<pubDate>{published}</pubDate>")
         # 正文为空的源（公众号推送只有标题和链接）就不写这个空壳，
