@@ -1,0 +1,144 @@
+"""增量检查、同页并发及局部失败回退。"""
+
+import time
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+from unittest.mock import Mock, patch
+
+from localrss.bridge import Bridge, StopRequested
+from localrss.models import Item
+from localrss.providers import zhihu
+from localrss.providers.bilibili_notify import BilibiliNotifyProvider
+
+
+class NotificationTests(unittest.TestCase):
+    def setUp(self):
+        self.provider = zhihu.ZhihuProvider({
+            "mode": "notifications", "limit": 4, "probe_limit": 2,
+            "max_pages": 2, "list_retries": 0,
+        })
+        self.rows = [{"id": str(i), "created": 100 - i} for i in range(4)]
+        self.provider.previous_items = [zhihu._notification_item(r, "all") for r in self.rows]
+        self.known = {item.id for item in self.provider.previous_items}
+        self.head = self.provider.previous_items[0].extra
+        self.head.update(full_scan_at=time.time(), scan_limit=4)
+        self.bridge = Mock(spec=Bridge)
+        cache = patch.dict(zhihu._AVATAR_CACHE, {"me": "me.jpg", "member:a": "a.jpg"})
+        cache.start()
+        self.addCleanup(cache.stop)
+
+    def test_prefetched_short_page_unchanged(self):
+        first = zhihu.ZhihuProvider({"token": "a"})
+        self.bridge.evaluate.return_value = [
+            {"ok": True, "items": self.rows[:2]}, {"ok": True, "items": []},
+        ]
+        first.prefetch(self.bridge, [self.provider])
+        items = self.provider.fetch(self.bridge, self.known)
+        self.assertIn("limit=2&offset=0", self.bridge.evaluate.call_args.args[0])
+        self.bridge.evaluate.assert_called_once()
+        self.assertEqual(len(items), 2)
+        self.assertNotIn("full_scan_at", items[0].extra)
+
+    def test_new_or_merged_or_incomplete_restarts_at_full_limit(self):
+        new = {"id": "new", "created": 101}
+        merged = dict(self.rows[0], merge_count=3)
+        for recent in ([new, self.rows[0]], [merged, self.rows[1]], [], self.rows[:1]):
+            with self.subTest(recent=recent):
+                self.bridge.reset_mock()
+                self.bridge.evaluate.side_effect = [
+                    {"ok": True, "items": recent, "next": "https://example.org/wrong"},
+                    {"ok": True, "items": [new] + self.rows[:3], "next": "http://www.zhihu.com/p2"},
+                    {"ok": True, "items": self.rows[3:]},
+                ]
+                items = self.provider.fetch(self.bridge, self.known)
+                calls = [c.args[0] for c in self.bridge.evaluate.call_args_list]
+                self.assertIn("limit=2&offset=0", calls[0])
+                self.assertIn("limit=4&offset=0", calls[1])
+                self.assertIn("https://www.zhihu.com/p2", calls[2])
+                self.assertEqual(len(items), 5)
+                self.assertTrue(items[0].extra["full_scan_at"])
+
+    def test_expired_or_missing_cache_never_probes(self):
+        self.head["full_scan_at"] = time.time() - 7201
+        self.assertEqual(self.provider._probe_limit(), 0)
+        self.head.update(full_scan_at=time.time(), scan_limit=6)
+        self.assertEqual(self.provider._probe_limit(), 0)
+        self.provider.previous_items = []
+        self.assertEqual(self.provider._probe_limit(), 0)
+
+    def test_probe_failure_does_not_consume_an_ordinary_page(self):
+        self.bridge.evaluate.side_effect = [RuntimeError("short page failed"),
+                                            {"ok": True, "items": self.rows}]
+        with redirect_stderr(StringIO()):
+            items = self.provider.fetch(self.bridge, self.known)
+        self.assertEqual(len(items), 4)
+        self.assertIn("limit=4&offset=0", self.bridge.evaluate.call_args.args[0])
+
+    def test_failed_prefetch_skips_second_probe(self):
+        first = zhihu.ZhihuProvider({"token": "a"})
+        self.bridge.evaluate.side_effect = [
+            [{"ok": False}, {"ok": True, "items": []}],
+            {"ok": True, "items": self.rows},
+        ]
+        first.prefetch(self.bridge, [self.provider])
+        self.provider.fetch(self.bridge, self.known)
+        self.assertEqual(self.bridge.evaluate.call_count, 2)
+        self.assertIn("limit=4&offset=0", self.bridge.evaluate.call_args.args[0])
+
+    def test_bilibili_only_retries_failed_category_and_follows_cursor(self):
+        provider = BilibiliNotifyProvider({"list_retries": 0})
+        self.bridge.evaluate.side_effect = [
+            [{"ok": True, "items": [{"id": "1", "kind": "love"}],
+              "cursor": {"id": "123", "time": 11}},
+             {"ok": False}, {"ok": True, "items": []}],
+            {"ok": True, "items": []},
+            {"ok": True, "items": [{"id": "2", "kind": "reply"}]},
+        ]
+        items = provider.fetch(self.bridge, set())
+        self.assertEqual([i.id for i in items], ["bilibili-notif:love:1", "bilibili-notif:reply:2"])
+        calls = [c.args[0] for c in self.bridge.evaluate.call_args_list]
+        self.assertEqual(len(calls), 3)
+        self.assertIn("Promise.all", calls[0])
+        self.assertIn("like_time=11", calls[1])
+        self.assertIn("/msgfeed/reply?", calls[2])
+
+
+class AnswerTests(unittest.TestCase):
+    def setUp(self):
+        self.provider = zhihu.ZhihuProvider({"token": "a"})
+        self.items = [Item(str(i), link=f"https://www.zhihu.com/question/1/answer/{i}",
+                           content="<p>回答</p><p>preview</p>", extra={"type": "answer"})
+                      for i in range(1, 5)]
+        self.bridge = Mock(spec=Bridge)
+
+    def test_two_pairs_pause_only_between_batches(self):
+        self.bridge.evaluate.side_effect = [
+            [{"ok": True, "content": f"<p>body {i}</p>"} for i in pair]
+            for pair in [(1, 2), (3, 4)]
+        ]
+        with patch.object(zhihu.time, "sleep") as sleep, redirect_stdout(StringIO()):
+            self.provider._enrich_fulltext(self.items, self.bridge)
+        self.assertEqual(self.bridge.evaluate.call_count, 2)
+        sleep.assert_called_once()
+        for item in self.items:
+            self.assertIn(f"body {item.id}", item.content)
+            self.assertTrue(zhihu._has_fulltext(item))
+
+    def test_only_unsafe_result_is_rendered_again(self):
+        self.bridge.evaluate.return_value = [
+            {"ok": True, "content": "<p>first</p>"},
+            {"ok": True, "finalUrl": self.items[0].link, "content": "<p>wrong</p>"},
+        ]
+        with (patch.object(self.provider, "_from_page", return_value="<p>second</p>") as render,
+              redirect_stdout(StringIO()), redirect_stderr(StringIO())):
+            self.provider._enrich_fulltext(self.items[:2], self.bridge)
+        render.assert_called_once_with(self.bridge, "answer", self.items[1].link)
+        self.assertIn("first", self.items[0].content)
+        self.assertIn("second", self.items[1].content)
+
+    def test_stop_does_not_retry(self):
+        self.bridge.evaluate.side_effect = StopRequested()
+        with self.assertRaises(StopRequested), redirect_stdout(StringIO()):
+            self.provider._enrich_fulltext(self.items[:2], self.bridge)
+        self.bridge.evaluate.assert_called_once()

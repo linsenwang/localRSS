@@ -16,6 +16,7 @@ import random
 import re
 import sys
 import time
+from dataclasses import replace
 from datetime import datetime, timedelta
 from urllib.parse import quote, unquote, urlsplit
 
@@ -309,7 +310,7 @@ FULLTEXT_SELECTORS: dict[str, tuple[list[str], list[str]]] = {
 #: 这些类型「页面上没有正文」是正常情况（问题可以没有描述），不算抓取失败。
 OPTIONAL_CONTENT_TYPES = {"question"}
 
-ITEM_DELAY_MS = 3000     # 两次抓取之间的间隔（再叠随机抖动）
+ITEM_DELAY_MS = 3000     # 两批全文请求之间的间隔（再叠随机抖动）
 MIN_CONTENT_LEN = 50
 
 #: 导航（navigate）之后最多等多久让新页面真的落地，见 ZhihuProvider._settle。
@@ -1084,9 +1085,21 @@ class ZhihuProvider(Provider):
                 return current
         return bridge.evaluate("location.href") or ""
 
-    def _first_url(self) -> str:
+    def _probe_limit(self) -> int:
+        """只在两小时内成功读过完整首页时，允许先核对前几条。"""
+        size = int(self.opt("probe_limit", 0))
+        limit = int(self.opt("limit", 20))
+        if not 0 < size < limit or len(self.previous_items) < limit:
+            return 0
+        head = self.previous_items[0].extra
+        if head.get("entry") != self.entry_name() or head.get("scan_limit") != limit:
+            return 0
+        age = time.time() - float(head.get("full_scan_at") or 0)
+        return size if 0 <= age < 7200 else 0
+
+    def _first_url(self, probe: int = 0) -> str:
         if self.mode == MODE_NOTIFICATIONS:
-            limit = int(self.opt("limit", 20))
+            limit = probe or int(self.opt("limit", 20))
             return f"{NOTIFICATIONS_API}?limit={limit}&offset=0&entry_name={self.entry_name()}"
         return API.format(token=quote(str(self.require("token")), safe="")) + "?offset=0&page_num=1"
 
@@ -1112,16 +1125,17 @@ class ZhihuProvider(Provider):
                     continue
                 notifications = provider.mode == MODE_NOTIFICATIONS
                 template = NOTIFICATIONS_EXTRACT_JS if notifications else EXTRACT_JS
-                code = template.replace("'__URL__'", json.dumps(provider._first_url()))
+                probe = provider._probe_limit() if notifications else 0
+                code = template.replace("'__URL__'", json.dumps(provider._first_url(probe)))
                 code = provider._with_avatar(code.replace("__PAGE_CHECK__", PAGE_CHECK_JS))
-                jobs.append((provider, notifications, code))
+                jobs.append((provider, notifications, code, probe))
             except (ValueError, TypeError):
                 # 配置错误交给该源自己的 fetch 报告，不连累同组其他源。
                 continue
         if len(jobs) < 2:
             return
         jobs.sort(key=lambda job: not job[1])
-        tasks = ",".join(f"() => ({code})" for _, _, code in jobs)
+        tasks = ",".join(f"() => ({code})" for _, _, code, _ in jobs)
         script = """
         (async () => {
           const tasks = [__TASKS__], results = [];
@@ -1142,9 +1156,14 @@ class ZhihuProvider(Provider):
             print(f"    [知乎] 预取失败，改为逐个抓取：{e}", file=sys.stderr)
             return
         if isinstance(results, list) and len(results) == len(jobs):
-            for (provider, _, _), result in zip(jobs, results):
+            for (provider, _, _, probe), result in zip(jobs, results):
                 if isinstance(result, dict) and result.get("ok"):
+                    if probe:
+                        result["_probe"] = probe
                     provider._first_page = result
+                elif probe:
+                    # 短页预取已经失败，直接走常规分页，不再重复同一请求。
+                    provider._skip_probe = True
 
     def fetch(self, bridge: Bridge, known_ids: set[str]) -> list[Item]:
         self._image_url = ""
@@ -1184,6 +1203,35 @@ class ZhihuProvider(Provider):
 
     # ---------- 通知中心 ----------
 
+    _skip_probe = False
+
+    def _probe_notifications(self, bridge: Bridge, known_ids: set[str], entry: str) -> list[Item] | None:
+        """核对短页，不能确认时交给常规分页，不消耗完整首页的重试次数。"""
+        probe = (self._first_page.pop("_probe", 0) if self._first_page is not None
+                 else self._probe_limit())
+        if not probe or self._skip_probe or len(self.previous_items) < probe:
+            return None
+        try:
+            result = self._fetch_page(bridge, self._first_url(probe), 1,
+                                      template=NOTIFICATIONS_EXTRACT_JS)
+            recent = [_notification_item(o, entry) for o in result.get("items") or []]
+        except StopRequested:
+            raise
+        except (RuntimeError, ValueError, TypeError, OverflowError) as e:
+            print(f"    [知乎] 通知增量检查失败，改查完整首页：{e}", file=sys.stderr)
+            return None
+        if len(recent) != probe:
+            return None
+        for item, old in zip(recent, self.previous_items):
+            if item.id not in known_ids:
+                return None
+            # 排除本地附加的扫描时间等字段，同时核对正文、动作和合并人数。
+            if any(old.extra.get(k) != v for k, v in item.extra.items()):
+                return None
+            if replace(item, extra=old.extra) != old:
+                return None
+        return recent
+
     def _fetch_notifications(self, bridge: Bridge, known_ids: set[str]) -> list[Item]:
         entry = self.entry_name()
         max_pages = int(self.opt("max_pages", 5))
@@ -1191,6 +1239,13 @@ class ZhihuProvider(Provider):
         items: list[Item] = []
         attempts = int(self.opt("list_retries", 2)) + 1
         delay_s = float(self.opt("list_retry_delay_s", 15))
+
+        # 短页只用于验证。出现新消息、合并通知变动、条数不足时，仍从原始
+        # limit 的第一页开始，不能沿用短页游标或消耗 max_pages 配额。
+        if max_pages > 0:
+            recent = self._probe_notifications(bridge, known_ids, entry)
+            if recent is not None:
+                return recent
 
         for page in range(1, max_pages + 1):
             result = retry_call(
@@ -1219,6 +1274,8 @@ class ZhihuProvider(Provider):
                 break
             url = next_url
 
+        if items and int(self.opt("probe_limit", 0)) > 0:
+            items[0].extra.update(full_scan_at=int(time.time()), scan_limit=int(self.opt("limit", 20)))
         return items
 
     def entry_name(self) -> str:
@@ -1660,9 +1717,22 @@ class ZhihuProvider(Provider):
 
         if todo:
             print(f"    [全文] 待补 {len(pending)} 条，本次请求 {len(todo)} 个页面")
-        for n, ((item_type, url, item_id), group) in enumerate(todo.items(), 1):
+        jobs = list(todo)
+        batch: dict[str, dict] = {}
+        for n, (item_type, url, item_id) in enumerate(jobs, 1):
+            group = todo[(item_type, url, item_id)]
+            if (not batch and item_type == "answer" and n < len(jobs)
+                    and jobs[n][0] == "answer" and self.opt("batch_answers", True)):
+                batch = self._fetch_answer_pair(bridge, url, jobs[n][1])
             try:
-                body = self._fulltext_with_retry(bridge, item_type, url, item_id)
+                if url in batch:
+                    body = self._fetched_body(item_type, url, batch.pop(url))
+                    if body is None:
+                        # 这一篇已经直取过，只有失败的那篇才走页面渲染。
+                        body = self._fulltext_with_retry(bridge, item_type, url, item_id,
+                                                         render_first=True)
+                else:
+                    body = self._fulltext_with_retry(bridge, item_type, url, item_id)
             except StopRequested:
                 raise
             except Exception as e:
@@ -1677,17 +1747,34 @@ class ZhihuProvider(Provider):
                     item.extra["content_locked"] = True
                 got = f"{len(body)} 字符" if body else "页面没有正文"
                 print(f"    [全文] {n}/{len(todo)} {item_type} {item_id} ({got})")
-            if n < len(todo):
+            if not batch and n < len(todo):
                 time.sleep(random.randint(ITEM_DELAY_MS, ITEM_DELAY_MS + 2000) / 1000)
         return items
 
+    def _fetch_answer_pair(self, bridge: Bridge, first: str, second: str) -> dict[str, dict]:
+        """同一标签页只并发两次只读 HTML 请求，导航和失败重试仍按顺序执行。"""
+        urls = [first, second]
+        if not all(url.startswith("https://www.zhihu.com/") for url in urls):
+            return {}
+        fetch = _fetch_page_js(FULLTEXT_SELECTORS["answer"][1])
+        try:
+            results = bridge.evaluate(f"Promise.all({json.dumps(urls)}.map({fetch}))")
+        except BridgeError:
+            return {}
+        if not isinstance(results, list) or len(results) != len(urls):
+            return {}
+        return {url: result if isinstance(result, dict) else {}
+                for url, result in zip(urls, results)}
+
     def _fulltext_with_retry(self, bridge: Bridge, item_type: str, url: str,
-                             item_id: str) -> str:
+                             item_id: str, *, render_first: bool = False) -> str:
         # 文章页更容易被风控随机重定向，多给几次机会
         max_retries = 4 if item_type == "article" else 2
         retry_sleep = 12 if item_type == "article" else 10
         for attempt in range(max_retries + 1):
             try:
+                if render_first and attempt == 0:
+                    return self._from_page(bridge, item_type, url)
                 return self._fulltext(bridge, item_type, url, item_id)
             except StopRequested:
                 raise
@@ -1729,6 +1816,11 @@ class ZhihuProvider(Provider):
             return None
 
         val = bridge.evaluate(f"({_fetch_page_js(content_sels)})({json.dumps(url)})")
+        return self._fetched_body(item_type, url, val)
+
+    @staticmethod
+    def _fetched_body(item_type: str, url: str, val: dict | None) -> str | None:
+        """单篇和批量直取共用同一套重定向、折叠和正文完整性检查。"""
         if not val or not val.get("ok"):
             reason = (val or {}).get("reason") or "空返回"
             # 问题没有描述时页面上本来就没有正文，不算失败；其他情况退回导航，

@@ -54,6 +54,8 @@ class Provider:
         self.options = dict(options or {})
         # 与具体站点无关的公共配置（目前只有全局关键词过滤）
         self.common = dict(common or {})
+        # 只读快照，首次运行和 --force 均为空。
+        self.previous_items: list[Item] = []
         #: postprocess 自己新造出来的条目数（比如图片合集）。
         #: fetch 抓到的新增走返回值，这个用来认「没抓到新动态、但 RSS 里多了内容」的情况。
         self.derived_items = 0

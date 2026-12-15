@@ -210,20 +210,25 @@ def _make_provider(feed_cfg, cfg: Config):
     )
 
 
+def _load_state(feed_cfg, cfg: Config):
+    store = Store(cfg.state_dir / f"{feed_cfg.id}.json",
+                  history=feed_cfg.history or cfg.history)
+    return store, store.load()
+
+
 def _run_feed(feed_cfg, cfg: Config, bridge: Bridge | None, force: bool = False,
-              *, provider=None, peers=()) -> dict:
+              *, provider=None, peers=(), state=None) -> dict:
     provider = provider or _make_provider(feed_cfg, cfg)
+    store, before = state or _load_state(feed_cfg, cfg)
+    provider.previous_items = [] if force else before
     provider.setup(bridge)
     if peers:
         provider.prefetch(bridge, peers)
 
-    store = Store(cfg.state_dir / f"{feed_cfg.id}.json",
-                  history=feed_cfg.history or cfg.history)
     # --force：假装本地什么都没有，翻满 max_pages 重抓一遍。
     # 但仍然合并进原有 state（不是清空），所以知乎全文这类补全过的内容不会丢。
     # before 是本轮之前 state 里有的条目（带着上一轮后处理的结果，比如知乎全文），
     # 用来算两件事：增量抓取的已知 id、以及本轮有哪些条目离开了 state（要归档）。
-    before = store.load()
     before_ids = {i.id for i in before}
     known = set() if force else before_ids
 
@@ -629,10 +634,14 @@ def main(argv: list[str] | None = None) -> int:
         pending = []
         for feed_cfg in group:
             try:
-                pending.append((feed_cfg, _make_provider(feed_cfg, cfg)))
+                provider = _make_provider(feed_cfg, cfg)
+                # 同站预取前就要知道哪些源已有历史，整轮复用同一份快照。
+                state = _load_state(feed_cfg, cfg)
+                provider.previous_items = [] if args.force else state[1]
+                pending.append((feed_cfg, provider, state))
             except Exception as e:
                 out.append((feed_cfg, None, e))
-        for index, (feed_cfg, provider) in enumerate(pending):
+        for index, (feed_cfg, provider, state) in enumerate(pending):
             # 停止信号在两次调用之间生效：要么整源跳过，要么由 bridge 在源内部抛出
             if stop.is_set():
                 out.append((feed_cfg, None, StopRequested()))
@@ -641,9 +650,9 @@ def main(argv: list[str] | None = None) -> int:
                 started = time.monotonic()
                 peers = []
                 if index == 0:
-                    peers = [p for _, p in pending[1:] if type(p) is type(provider)]
+                    peers = [p for _, p, _ in pending[1:] if type(p) is type(provider)]
                 r = _run_feed(feed_cfg, cfg, bridges.get(key), force=args.force,
-                              provider=provider, peers=peers)
+                              provider=provider, peers=peers, state=state)
             except StopRequested as e:
                 out.append((feed_cfg, None, e))
                 break

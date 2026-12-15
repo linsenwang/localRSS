@@ -71,7 +71,7 @@ output:
 # 多个源共用一个 session/标签页，导航和后处理按顺序执行。
 # 不同站点可同时抓取，ithome 读 xiaomi-new.xml 做跨源去重时，
 # 拿到的是本轮之前或本轮的完整文件。
-concurrency: 3
+concurrency: 6
 
 # 全局关键词过滤：标题或正文命中任一关键词的条目会被丢掉（大小写不敏感的子串匹配）。
 # 对所有 feeds 生效，去掉/关掉就把整个列表清空。
@@ -154,6 +154,7 @@ feeds:
   #                             （收藏/赞同/换标题重抓）带出来时，仍然认得出来、不会再发一遍。
   #                             0 = 只比窗口内的条目（老行为，会看到旧文章被重发一次）。
   #   fulltext: true            抓全文（导航到内容页从 DOM 取正文）。每条只抓一次，存在 state 里。
+  #   batch_answers: true       同站回答每批最多直取两篇，折叠或跳转的页面仍单独渲染。
   #   max_fulltext_per_run: 30  每次运行最多补几篇全文（首次启用时历史条目分批补齐，避免单次跑太久）。
   #                             **还有得补的一律不发**（免得半截摘要进了阅读器就再也刷不掉，
   #                             见 README「zhihu · fulltext」）；调大只是让积压补得更快，
@@ -237,6 +238,8 @@ feeds:
   #                         （名字写错的话接口不报错、只回空列表，所以代码里会先校验）
   #   max_pages: 5          最多翻几页。offset 按时间走，翻满就到头
   #   limit: 20             每页条数
+  #   probe_limit: 5        增量时先比最近 5 条，变化就从完整首页重新抓。0 关闭。
+  #                         每 2 小时复查一次完整首页，补上靠后通知的修改。
   - id: zhihu-notifications
     type: zhihu
     title: 知乎通知
@@ -247,6 +250,7 @@ feeds:
     options:
       mode: notifications
       entry_name: all
+      probe_limit: 5
 
   # ---- B 站消息中心（谁赞了/回复了/@了你）----
   #

@@ -30,7 +30,7 @@ import time
 from datetime import datetime
 from urllib.parse import urlencode
 
-from ..bridge import Bridge
+from ..bridge import Bridge, BridgeError
 from ..models import Item
 from . import register
 from .base import Provider, retry_call
@@ -301,6 +301,23 @@ class BilibiliNotifyProvider(Provider):
             params[CURSOR_PARAM[entry]] = str(cursor.get("time") or 0)
         return f"{API.format(entry=API_ENTRY[entry])}?{urlencode(params)}"
 
+    def _page_code(self, entry: str, cursor: dict | None) -> str:
+        return EXTRACT_JS.replace("__URL__", self._page_url(entry, cursor)).replace("__KIND__", entry)
+
+    def _first_pages(self, bridge: Bridge, entries: list[str]) -> dict[str, dict]:
+        """三个分类的游标相互独立，同一页并行取首页，失败的分类单独重试。"""
+        if len(entries) < 2 or not self.opt("prefetch", True):
+            return {}
+        tasks = ",".join(self._page_code(entry, None) for entry in entries)
+        try:
+            results = bridge.evaluate(f"Promise.all([{tasks}])")
+        except BridgeError:
+            return {}
+        if not isinstance(results, list) or len(results) != len(entries):
+            return {}
+        return {entry: result for entry, result in zip(entries, results)
+                if isinstance(result, dict) and result.get("ok")}
+
     def fetch(self, bridge: Bridge, known_ids: set[str]) -> list[Item]:
         max_pages = int(self.opt("max_pages", 5))
         attempts = int(self.opt("list_retries", 2)) + 1
@@ -308,10 +325,12 @@ class BilibiliNotifyProvider(Provider):
         items: list[Item] = []
         seen: set[str] = set()
 
-        for entry in self.entries:
+        entries = self.entries
+        first = self._first_pages(bridge, entries) if max_pages > 0 else {}
+        for entry in entries:
             cursor: dict | None = None
             for page in range(1, max_pages + 1):
-                result = retry_call(
+                result = first.pop(entry, None) or retry_call(
                     lambda e=entry, c=cursor, p=page: self._fetch_page(bridge, e, c, p),
                     attempts=attempts, delay_s=delay_s,
                     label=f"B 站消息（{_entry_label(entry)}）第 {page} 页",
@@ -342,8 +361,7 @@ class BilibiliNotifyProvider(Provider):
 
     def _fetch_page(self, bridge: Bridge, entry: str, cursor: dict | None,
                     page: int) -> dict:
-        url = self._page_url(entry, cursor)
-        code = EXTRACT_JS.replace("__URL__", url).replace("__KIND__", entry)
+        code = self._page_code(entry, cursor)
         for attempt in range(2):
             result = self._evaluate_list(bridge, code)
             if result and result.get("ok"):
