@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -342,6 +343,7 @@ def _run_feed(feed_cfg, cfg: Config, bridge: Bridge | None, force: bool = False,
     return {
         "path": str(output_path),
         "changed": changed,
+        "digest": hashlib.sha256(rss.encode("utf-8")).hexdigest() if changed else None,
         "total": len(visible),
         "added": added,
         "new_visible": new_visible,
@@ -618,6 +620,7 @@ def main(argv: list[str] | None = None) -> int:
     #: 本轮有新内容的源，抓完汇总成一条 macOS 通知（见文件末尾）
     news: list[str] = []
     changed = False
+    published: dict[str, str] = {}
     closed = 0
     left: list[dict] = []
 
@@ -717,7 +720,8 @@ def main(argv: list[str] | None = None) -> int:
                 # 编辑、合集、补全也可能改变订阅。仅 state 变化时不唤醒下游。
                 if r["changed"]:
                     changed = True
-                    _notify_hub(feed_cfg, cfg)
+                    if _notify_hub(feed_cfg, cfg) and (feed_cfg.hub_url or cfg.hub_url):
+                        published[_feed_url(cfg, feed_cfg)] = r["digest"]
                     # 桌面提醒仍只报真正新增的可见内容。
                     if r["new_visible"] and (r["added"] or r["derived"] or r["released"]):
                         name = feed_cfg.title or feed_cfg.id
@@ -761,7 +765,7 @@ def main(argv: list[str] | None = None) -> int:
     marker = os.environ.get("LOCAL_RSS_CHANGE_FILE")
     if changed and marker:
         try:
-            Path(marker).write_text("1\n", encoding="ascii")
+            Path(marker).write_text(json.dumps(published), encoding="utf-8")
         except OSError as e:
             print(f"[刷新] 无法写入更新标记：{e}", file=sys.stderr)
     # 有新内容就发一条 macOS 通知（桌面上一眼看到，不用翻日志）。

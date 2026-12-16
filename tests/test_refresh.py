@@ -1,5 +1,7 @@
 """离线回归测试，不需要启动 WebBridge 或发送真实通知。"""
 
+import hashlib
+import json
 import os
 import tempfile
 import threading
@@ -179,7 +181,10 @@ class OutputTests(unittest.TestCase):
                 return [Item("id", content=self.content)]
 
         config = self.root / "config.yaml"
-        config.write_text("feeds:\n  - {id: local, type: test, site_url: https://example.org}\n")
+        config.write_text(
+            "output: {base_url: https://example.org, hub_url: https://example.org/hub}\n"
+            "feeds:\n  - {id: local, type: test, site_url: https://example.org}\n"
+        )
         marker = self.root / "changed"
         paths = [self.root / "output/local.xml", self.root / "state/local.json"]
         with (redirect_stdout(StringIO()), patch.dict(providers._REGISTRY, test=Local),
@@ -188,7 +193,9 @@ class OutputTests(unittest.TestCase):
               patch.object(cli, "_notify_hub") as ping,
               patch.object(cli.notify, "send") as notify):
             self.assertEqual(cli.main(["-c", str(config)]), 0)
-            self.assertTrue(marker.read_bytes())
+            self.assertEqual(json.loads(marker.read_text()), {
+                "https://example.org/local.xml": hashlib.sha256(paths[0].read_bytes()).hexdigest(),
+            })
             marker.unlink()
             for path in paths:
                 os.utime(path, (1, 1))
@@ -198,7 +205,9 @@ class OutputTests(unittest.TestCase):
             ping.assert_called_once()
             Local.content = "two"
             self.assertEqual(cli.main(["-c", str(config)]), 0)
-            self.assertTrue(marker.read_bytes())
+            self.assertEqual(json.loads(marker.read_text()), {
+                "https://example.org/local.xml": hashlib.sha256(paths[0].read_bytes()).hexdigest(),
+            })
             self.assertEqual(ping.call_count, 2)
             notify.assert_called_once()
             self.assertIn("two", paths[0].read_text())

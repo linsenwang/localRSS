@@ -192,54 +192,6 @@ ensure_webbridge() {
 
 ensure_webbridge || exit 1
 
-# local_rss 写完 feed 并通知 hub 后，FreshRSS 还需要一点时间拉取。
-# 等几秒后写一个请求文件，由 SwiftBar 插件去触发 NetNewsWire 刷新。
-# 这样定时任务不需要自己拿辅助功能权限，只要 SwiftBar 有权限即可。
-#
-# SwiftBar 偶尔会把主线程卡死，插件不再执行、请求文件就没人消费。这里等 15 秒
-# 确认是否处理；没处理就本轮跳过，不再重启 SwiftBar（请求文件会留着，插件恢复
-# 后的下一轮定时执行时会读到）。
-refresh_netnewswire() {
-  local delay="${NNW_REFRESH_DELAY:-0}"
-  # SwiftBar 2.1.x 的 refreshplugin 认插件 id（完整路径）或 name（文件名第一个
-  # 点之前那段），不认带扩展名的文件名；2.0.1 也认 name，所以这里用 name，
-  # 两个版本都能命中。插件改名的话用 NNW_PLUGIN_NAME 覆盖。
-  local plugin_name="${NNW_PLUGIN_NAME:-netnewswire_unread}"
-  local request_file="${HOME}/Library/Caches/swiftbar-netnewswire.request"
-
-  if ! pgrep -x NetNewsWire >/dev/null 2>&1; then
-    log "NetNewsWire 未运行，跳过刷新"
-    return 0
-  fi
-
-  log "等待 ${delay}s 让 FreshRSS 处理更新..."
-  sleep "$delay"
-
-  mkdir -p "$(dirname "$request_file")"
-
-  write_request() { date +%s > "$request_file"; }
-  ask_swiftbar() {
-    open -g "swiftbar://refreshplugin?name=${plugin_name}" >/dev/null 2>&1 || true
-  }
-  # 插件读到请求文件会立刻删掉；文件还在 = SwiftBar 没把插件跑起来。
-  wait_consumed() {
-    local i
-    for i in $(seq 1 "$(($1 * 5))"); do
-      [ -f "$request_file" ] || return 0
-      sleep 0.2
-    done
-    [ ! -f "$request_file" ]
-  }
-
-  write_request
-  ask_swiftbar
-  if wait_consumed 15; then
-    log "已请求 SwiftBar 刷新 NetNewsWire"
-  else
-    log "SwiftBar 没有处理刷新请求，本轮跳过 NetNewsWire 刷新"
-  fi
-}
-
 # 透传参数：run.sh zhihu-kvxjr369f 等
 change_file="$(mktemp "${TMPDIR:-/tmp}/local-rss-changed.XXXXXXXX")" || exit 1
 trap 'rm -f "$change_file"' EXIT
@@ -250,7 +202,8 @@ ec=$?
 # 刷新 —— 否则一个源抽风就会把整轮更新挡在阅读器外面。
 if [ "$ec" -eq 0 ] || [ "$ec" -eq 1 ]; then
   if [ -s "$change_file" ]; then
-    refresh_netnewswire
+    # 推送与菜单栏交接都有限时，阅读器异常不改变抓取退出码。
+    "$PYTHON" -m localrss.reader "$change_file" 9>&- || log "请求 NetNewsWire 刷新失败"
   else
     log "RSS 未变化，跳过 NetNewsWire 刷新"
   fi
