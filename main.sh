@@ -11,9 +11,9 @@
 #   ./main.sh archive            看各源的持续归档（文件数 / 体积 / 条数 / 时间范围）
 #   ./main.sh archive dump <源> [--limit N] [--grep 词] [--json]
 #                                导出某个源的历史条目（默认最新的在前，全部）
-#   ./main.sh status             看 pm2 进程 / 订阅地址 / 数据概览
+#   ./main.sh status             看 launchd 定时任务 / pm2 进程 / 订阅地址 / 数据概览
 #   ./main.sh log [行数]         看最近抓取日志（默认 20 行）
-#   ./main.sh restart|stop|start 控制 pm2 里的定时抓取任务
+#   ./main.sh restart|stop|start 控制定时抓取、HTTP 和 Hub 服务
 #
 # RSS 内容变化时会让 SwiftBar 插件触发 NetNewsWire 刷新（个别源失败、其余源已
 # 更新时也会）。默认等本机 hub 确认推送，最多 8 秒；设置 NNW_REFRESH_DELAY
@@ -40,23 +40,59 @@ cd "$SCRIPT_DIR"
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
 
-# 手动入口：撞上正在跑的那次刷新时接管它（见 run.sh 的单实例锁）。
-export LOCAL_RSS_TAKEOVER="${LOCAL_RSS_TAKEOVER:-1}"
+# 只给手动抓取设置接管标记，避免 PM2 创建进程时把它存入定时任务的环境。
+manual_refresh() {
+  export LOCAL_RSS_TAKEOVER="${LOCAL_RSS_TAKEOVER:-1}"
+  exec "$SCRIPT_DIR/run.sh" "$@"
+}
 
 PORT="$(grep -oE "PORT: *'[0-9]+'" ecosystem.config.js 2>/dev/null | grep -oE '[0-9]+' | head -1)"
 PORT="${PORT:-8666}"
-APPS="local-rss local-rss-http local-rss-hub"
 LOG_FILE="$SCRIPT_DIR/logs/pm2-out.log"
+LABEL=com.localrss.refresh
+DOMAIN="gui/$(id -u)"
+AGENT="$HOME/Library/LaunchAgents/$LABEL.plist"
 
 # 跟 pm2 相关但只在需要时才要求它存在
 need_pm2() {
   command -v pm2 >/dev/null 2>&1 || { echo "找不到 pm2，请先安装：npm i -g pm2"; exit 1; }
 }
 
+schedule_loaded() {
+  launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1
+}
+
+cmd_services() {
+  need_pm2
+  if [ "$1" = stop ]; then
+    launchctl disable "$DOMAIN/$LABEL" || return 1
+    if schedule_loaded; then launchctl bootout "$DOMAIN/$LABEL" || return 1; fi
+    pm2 stop local-rss local-rss-http local-rss-hub
+    return
+  fi
+
+  plutil -lint "deploy/$LABEL.plist" || return 1
+  mkdir -p "$HOME/Library/LaunchAgents" "$SCRIPT_DIR/logs" || return 1
+  if schedule_loaded; then launchctl bootout "$DOMAIN/$LABEL" || return 1; fi
+  install -m 644 "deploy/$LABEL.plist" "$AGENT" || return 1
+  launchctl enable "$DOMAIN/$LABEL" || return 1
+  launchctl bootstrap "$DOMAIN" "$AGENT" || return 1
+  # 重新读取配置，确保旧版 PM2 的 cron_restart 被关闭。
+  pm2 startOrRestart ecosystem.config.js
+}
+
 cmd_status() {
   need_pm2
+  echo "== launchd 定时抓取 =="
+  if schedule_loaded; then
+    launchctl print "$DOMAIN/$LABEL" | awk '
+      /"Minute" =>/ {printf "  每小时 %02d 分\n", $NF}
+      /last exit code =/ {print "  最近一次调度退出码 " $NF}'
+  else
+    echo "  未加载，运行 ./main.sh start 启用"
+  fi
   echo "== pm2 进程 =="
-  pm2 list 2>/dev/null | grep -E "^\│ id|local-rss" || echo "  （没有 local-rss 相关进程，跑 ./main.sh 或 pm2 start ecosystem.config.js）"
+  pm2 list 2>/dev/null | grep -E "^\│ id|local-rss" || echo "  （没有 local-rss 相关进程，运行 ./main.sh start）"
 
   local tsip
   tsip="$(tailscale ip -4 2>/dev/null | head -1)"
@@ -112,7 +148,7 @@ PY
 
   echo
   echo "== 关键配置 =="
-  grep -E "^\s+(cron_restart|PORT|HOST):" ecosystem.config.js | sed 's/^/  /'
+  grep -E "^[[:space:]]+(PORT|HOST):" ecosystem.config.js | sed 's/^/  /'
 }
 
 cmd_log() {
@@ -149,19 +185,14 @@ usage() {
 }
 
 case "${1:-}" in
-  "" )        exec "$SCRIPT_DIR/run.sh" ;;
-  force)      shift; exec "$SCRIPT_DIR/run.sh" --force "$@" ;;
+  "" )        manual_refresh ;;
+  force)      shift; manual_refresh --force "$@" ;;
   clean)      shift; cmd_clean "$@" ;;
   ping)       shift; cmd_ping "$@" ;;
   archive)    shift; cmd_archive "$@" ;;
   status)     shift; cmd_status "$@" ;;
   log)        shift; cmd_log "$@" ;;
-  restart|stop|start)
-              need_pm2
-              for a in $APPS; do pm2 "$1" "$a" >/dev/null 2>&1 || true; done
-              echo "pm2 $1 完成：$APPS"
-              pm2 list 2>/dev/null | grep -E "^\│ id|local-rss"
-              ;;
+  restart|stop|start) cmd_services "$1" ;;
   -h|--help|help) usage ;;
-  * )         exec "$SCRIPT_DIR/run.sh" "$@" ;;
+  * )         manual_refresh "$@" ;;
 esac

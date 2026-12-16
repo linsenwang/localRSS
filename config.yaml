@@ -3,7 +3,7 @@
 # 每个 feeds 条目 = 一个 RSS 输出文件。
 # type 对应 localrss/providers/ 下已注册的 provider（见 `python3 rss.py --list-types`）。
 #
-# 注意：定时刷新的间隔不在这里，在 ecosystem.config.js 的 cron_restart（pm2 调度）。
+# 定时刷新由 deploy/com.localrss.refresh.plist 控制，修改后运行 ./main.sh restart。
 
 bridge:
   # Kimi WebBridge daemon 地址，一般不用改

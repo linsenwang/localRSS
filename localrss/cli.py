@@ -35,7 +35,7 @@ def _setup_signals(stop: threading.Event) -> None:
     """SIGINT/SIGTERM → 先记个标记，等当前这次 WebBridge 调用收尾再退出。
 
     不直接在 handler 里抛 KeyboardInterrupt，是因为信号往往正好打在某个调用
-    中途（定时任务最明显：pm2 的 cron_restart 正好在进程刚起来那一下发信号）。
+    中途（例如手动接管正在进行的定时刷新）。
     那次调用被丢下不管，浏览器那边照样会把标签页开出来，但 daemon 没把它记进
     session —— close_session 之后永远够不着，就成了得手动关的残留页面。
     详见 README「标签页清理」。
@@ -727,7 +727,7 @@ def main(argv: list[str] | None = None) -> int:
                         name = feed_cfg.title or feed_cfg.id
                         news.append(f"{name} +{r['new_visible']}")
     except (KeyboardInterrupt, StopRequested):
-        # 被 pm2 cron_restart / Ctrl-C / kill 打断（关机、手动重跑等）：不打 traceback
+        # 被 pm2 stop / Ctrl-C / kill 打断（关机、手动重跑等）：不打 traceback
         # 污染日志，但仍然走下面的清理。KeyboardInterrupt 还留着兜底 —— 信号 handler
         # 之外（比如非主线程）抛出来的中断也得收干净。
         interrupted = True

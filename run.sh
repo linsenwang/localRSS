@@ -9,8 +9,7 @@
 # config.yaml 的 bridge.browser 自己把窗口开出来。
 # 标签页清理由 rss.py 自己负责（结束时 close_session），这里不用管。
 #
-# 同一时间只跑一个实例：pm2 的 cron_restart 偶尔会在分钟边界连发两次
-# （:01:59 和 :02:00），第二次会和第一次抢 WebBridge 的标签页，整轮都失败。
+# launchd 定时通知 PM2 执行一次。定时刷新不能抢走手动刷新正在用的标签页。
 # 定时触发撞上在跑的那次就跳过；手动触发（LOCAL_RSS_TAKEOVER=1，由 main.sh 设）
 # 则把在跑的那次干掉接管 —— 详见下面的单实例锁。
 
@@ -31,7 +30,7 @@ log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
 # 行记着拿锁的那个 shell 的 pid（lsof 看不到时用它兜底找在跑的那次）。
 #
 # 撞上「已经在跑」时怎么办，看是谁触发的：
-#   定时触发（pm2 cron_restart / launchd，默认）：跳过。那多半是上一轮还没跑完，
+#   定时触发（默认）：跳过。那多半是上一轮还没跑完，
 #     硬抢会把它开出来的标签页搅乱。
 #   手动触发（main.sh → rss，LOCAL_RSS_TAKEOVER=1）：接管，把在跑的那次干掉。
 #     手动多半是因为后台那次卡住了才想起手动跑，不该排在它后面等。
@@ -154,7 +153,20 @@ if ! try_lock; then
   log "已接管，开始本次刷新"
 fi
 
-printf '%s\n' "$$" > "$LOCK_FILE"
+# 唤醒补跑可能紧挨下一次定时触发。持锁检查上次完成时间，避免连续开两遍标签页。
+# PM2 会设置 pm_id；手动刷新和指定源的调用不受限制。
+scheduled=0
+last="$(sed -n '2p' "$LOCK_FILE")"
+[[ "$last" =~ ^[0-9]+$ ]] || last=0
+if [ -n "${pm_id:-}" ] && [ "$TAKEOVER" != 1 ] && [ "$#" -eq 0 ]; then
+  scheduled=1
+  elapsed=$(( $(date +%s) - last ))
+  if [ "$elapsed" -ge 0 ] && [ "$elapsed" -lt 60 ]; then
+    log "上次定时刷新刚完成（${elapsed} 秒前），跳过本次重复触发"
+    exit 0
+  fi
+fi
+printf '%s\n%s\n' "$$" "$last" > "$LOCK_FILE"
 
 if [ ! -x "$WEBBRIDGE_BIN" ]; then
   log "错误：找不到 $WEBBRIDGE_BIN"
@@ -201,6 +213,9 @@ ec=$?
 # 退出码 1 = 部分源失败，但其余源已经写完、hub 也通知过了。这种也要让阅读器
 # 刷新 —— 否则一个源抽风就会把整轮更新挡在阅读器外面。
 if [ "$ec" -eq 0 ] || [ "$ec" -eq 1 ]; then
+  if [ "$scheduled" -eq 1 ]; then
+    printf '%s\n%s\n' "$$" "$(date +%s)" > "$LOCK_FILE"
+  fi
   if [ -s "$change_file" ]; then
     # 推送与菜单栏交接都有限时，阅读器异常不改变抓取退出码。
     "$PYTHON" -m localrss.reader "$change_file" 9>&- || log "请求 NetNewsWire 刷新失败"

@@ -1,53 +1,40 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  macOS launchd 定时刷新（每 30 分钟一次）。
-
-  启用：
-    cp deploy/com.localrss.refresh.plist ~/Library/LaunchAgents/
-    launchctl unload ~/Library/LaunchAgents/com.localrss.refresh.plist 2>/dev/null
-    launchctl load  ~/Library/LaunchAgents/com.localrss.refresh.plist
-    launchctl list | grep localrss          # 确认已加载
-
-  立即跑一次：
-    launchctl start com.localrss.refresh
-
-  停用：
-    launchctl unload ~/Library/LaunchAgents/com.localrss.refresh.plist
-
-  改间隔：改下面的 StartInterval（秒）后重新 load。
-  日志：logs/refresh.log / logs/refresh.err.log
+  ./main.sh start 或 restart 安装此任务。调整时间后重新安装。
+  launchd 无权直接读取 Downloads，交给已登录用户的 PM2 执行并记录日志。
+  只启动已登记且空闲的 local-rss，不启动第二个 PM2 daemon。
 -->
 <plist version="1.0">
 <dict>
     <key>Label</key>
     <string>com.localrss.refresh</string>
-
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    </dict>
     <key>ProgramArguments</key>
     <array>
         <string>/bin/bash</string>
-        <string>/Users/yangqian/Downloads/local_rss/run.sh</string>
+        <string>-ec</string>
+        <string><![CDATA[
+            test -S "$HOME/.pm2/rpc.sock" || exit 69
+            pid="$(pm2 pid local-rss)"
+            case "$pid" in
+                0|'') exec pm2 restart local-rss --cron-restart 0 --silent ;;
+                *[!0-9]*) exit 1 ;;
+                *) exit 0 ;;
+            esac
+        ]]></string>
     </array>
-
-    <key>WorkingDirectory</key>
-    <string>/Users/yangqian/Downloads/local_rss</string>
-
-    <!-- 30 分钟；改这里即可调整刷新间隔（单位：秒） -->
-    <key>StartInterval</key>
-    <integer>1800</integer>
-
-    <!-- 加载时（含开机/登录后）先跑一次 -->
-    <key>RunAtLoad</key>
-    <true/>
-
-    <!-- 上一次没跑完就跳过这一次，避免叠加 -->
+    <!-- 避开整点和半点发稿，给平台留两分钟更新列表。加载时不额外抓取。 -->
+    <key>StartCalendarInterval</key>
+    <array>
+        <dict><key>Minute</key><integer>2</integer></dict>
+        <dict><key>Minute</key><integer>32</integer></dict>
+    </array>
     <key>ProcessType</key>
     <string>Background</string>
-
-    <!-- 休眠期间错过的时间点，唤醒后会补跑一次，不会堆积 -->
-    <key>StandardOutPath</key>
-    <string>/Users/yangqian/Downloads/local_rss/logs/refresh.log</string>
-    <key>StandardErrorPath</key>
-    <string>/Users/yangqian/Downloads/local_rss/logs/refresh.err.log</string>
 </dict>
 </plist>
