@@ -22,6 +22,7 @@ from . import notify
 from . import providers
 from . import websub
 from .archive import Archive, human_size
+from .bilibili_history import backup_daily
 from .bridge import Bridge, BridgeError, StopRequested, check_bridge
 from .config import Config, load_config
 from .models import Item
@@ -664,6 +665,15 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 r["elapsed"] = time.monotonic() - started
                 out.append((feed_cfg, r, None))
+        # 复用 B 站组的登录态。历史备份独立于 RSS 的过滤、推送和归档窗口。
+        if (not stop.is_set() and os.environ.get("LOCAL_RSS_SCHEDULED") == "1"
+                and any(f.type == "bilibili" and f.options.get("backup_history") for f in group)):
+            try:
+                backup_daily(bridges[key], cfg.archive_dir, cfg.group_title)
+            except StopRequested as e:
+                out.append((group[0], None, e))
+            except Exception as e:
+                print(f"[bilibili-history] 备份失败，下轮重试：{e}", file=sys.stderr)
         return out
 
     executor = ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="feed")

@@ -34,7 +34,7 @@ class ScheduleTests(unittest.TestCase):
         bridge.chmod(0o755)
         (self.root / "rss.py").write_text(
             "import os, sys\n"
-            "with open('calls', 'a') as f: print('called', file=f)\n"
+            "with open('calls', 'a') as f: print('called', os.environ['LOCAL_RSS_SCHEDULED'], file=f)\n"
             "sys.exit(int(os.environ['TEST_STATUS']))\n"
         )
 
@@ -51,6 +51,8 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(self.refresh(), 1)
         self.assertEqual(self.refresh("./main.sh"), 2)
         self.assertEqual(self.refresh("./run.sh", "ithome"), 3)
+        self.assertEqual((self.root / "calls").read_text().splitlines(),
+                         ["called 1", "called 0", "called 0"])
         self.assertEqual(self.refresh(), 3)
         lock = self.root / "local-rss-run.lock"
         lock.write_text(f"0\n{int(time.time()) - 61}\n")

@@ -110,6 +110,9 @@ feeds:
     history: 150         # 纯文本 + 封面，每条约 1.6 KB；满 150 条约 240 KB
     options:
       mode: feed       # feed = 关注动态；space = 指定 UP 主
+      # 北京时间每天首次定时刷新备份观看记录，失败下轮再试。仅写入
+      # archive/bilibili-history/history.{json,csv}，不发布到 RSS。
+      backup_history: true
       max_pages: 3     # 每页约 20 条，抓满 max_pages 或遇到已有记录就停
       # 过滤掉「转发自 @自己」的回环转发（转发的原动态就是本人发的）
       filter_self_repost: false

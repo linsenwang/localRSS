@@ -207,7 +207,7 @@ ensure_webbridge || exit 1
 # 透传参数：run.sh zhihu-kvxjr369f 等
 change_file="$(mktemp "${TMPDIR:-/tmp}/local-rss-changed.XXXXXXXX")" || exit 1
 trap 'rm -f "$change_file"' EXIT
-LOCAL_RSS_CHANGE_FILE="$change_file" "$PYTHON" "$SCRIPT_DIR/rss.py" "$@"
+LOCAL_RSS_SCHEDULED="$scheduled" LOCAL_RSS_CHANGE_FILE="$change_file" "$PYTHON" "$SCRIPT_DIR/rss.py" "$@"
 ec=$?
 
 # 退出码 1 = 部分源失败，但其余源已经写完、hub 也通知过了。这种也要让阅读器
