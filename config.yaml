@@ -309,10 +309,10 @@ feeds:
       # 正常读取消息库，缺失的推送只从内存信息流补充。
       webview_cache: false       # 不从分享缓存补查
       subscription_albums: false # 不识别或查询公开合集
-      # 用 lldb 挂一下 WeChat 扫内存里的 bizmsgresortv2h5 响应（约 10 秒，期间微信会短暂停住），
+      # 直接读 WeChat 内存扫 bizmsgresortv2h5 响应（约 0.4 秒，不暂停微信，helper 见 tools/wechat_memory_reader.c），
       # 另存到 state/wechat-mp.memory.json，provider 只采纳已关注号、时间/来源校验通过的图文。
       memory_feed: true
-      memory_scan: true          # 每次刷新前扫一次；不想冻结微信可改 false，只读已有缓存
+      memory_scan: true          # 每次刷新前扫一次；不想读微信内存可改 false，只读已有缓存
       memory_scan_interval: 1200  # 缓存多少秒内不重复扫
       refresh_db:
         enabled: false   # provider 不自己解密；改由专用 helper（见 README）

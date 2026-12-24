@@ -1,6 +1,8 @@
 """用合成内存块测试订阅号采集，无需微信或 LLDB。"""
 
+import io
 import json
+import struct
 import tempfile
 import time
 import unittest
@@ -27,6 +29,23 @@ def message(mid=12, **kwargs):
 
 def escaped(raw):
     return json.dumps(raw.decode())[1:-1].encode()
+
+
+def pack_frames(size, *parts):
+    """按 helper 协议打包内存：区域头，随后是数据帧或空洞（整数）。"""
+    out = struct.pack("<II", 0, size)
+    for part in parts:
+        if isinstance(part, int):
+            out += struct.pack("<II", 2, part)
+        elif part:
+            out += struct.pack("<II", 1, len(part)) + part
+    return out
+
+
+def split_at(buf, cuts):
+    cuts = sorted({c for c in cuts if 0 < c < len(buf)})
+    bounds = [0, *cuts, len(buf)]
+    return [buf[a:b] for a, b in zip(bounds, bounds[1:])]
 
 
 def process_for(buf):
@@ -94,6 +113,30 @@ class ScanTests(unittest.TestCase):
         with patch.object(scan, "CHUNK_SIZE", 512):
             self.assertEqual(scan._articles(scan._capture(process, lldb, 16), 7), [])
 
+    def test_stream_matches_split_chunks(self):
+        raw = message()
+        for cuts in ((), (1, 7, 31), (raw.index(b"Title") + 9,), (len(raw) - 1,)):
+            with self.subTest(cuts=cuts), patch.object(scan, "MAX_OBJECT", 512):
+                stream = io.BytesIO(pack_frames(len(raw), *split_at(raw, cuts)))
+                fragments = list(scan._read_fragments_stream(stream))
+                self.assertEqual(scan._articles(fragments, 7)[0]["title"], "测试文章")
+
+    def test_stream_gap_does_not_join_partial_records(self):
+        raw = message()
+        stream = io.BytesIO(pack_frames(len(raw) + 1, raw[:30], 1, raw[30:]))
+        self.assertEqual(scan._articles(list(scan._read_fragments_stream(stream)), 7), [])
+
+    def test_main_prefers_helper_over_debugger(self):
+        out = tempfile.TemporaryDirectory()
+        self.addCleanup(out.cleanup)
+        path = Path(out.name) / "cache.json"
+        with patch.object(scan, "_capture_helper", return_value=([message()], 0.05)), \
+                patch.object(scan, "_ensure_lldb", side_effect=AssertionError("不应附加调试器")), \
+                redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            with patch.object(scan.sys, "argv", ["scan", "--pid", "1", "--out", str(path)]):
+                self.assertEqual(scan.main(), 0)
+        self.assertEqual(len(json.loads(path.read_bytes())["items"]), 1)
+
     def test_detach_before_parsing_and_preserve_cache_on_read_failure(self):
         process, lldb = process_for(message())
         parse = scan._articles
@@ -102,7 +145,9 @@ class ScanTests(unittest.TestCase):
             process.Detach.assert_called_once()
             return parse(*args)
 
-        with tempfile.TemporaryDirectory() as directory, patch.object(scan, "_ensure_lldb", return_value=lldb), \
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(scan, "_capture_helper", return_value=None), \
+                patch.object(scan, "_ensure_lldb", return_value=lldb), \
                 patch.object(scan, "_articles", side_effect=after_detach), \
                 redirect_stdout(StringIO()), redirect_stderr(StringIO()):
             path = Path(directory) / "cache.json"

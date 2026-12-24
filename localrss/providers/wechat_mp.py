@@ -616,7 +616,8 @@ class WechatMpProvider(Provider):
         """可选：刷新前先扫一遍微信进程内存里的订阅号信息流。
 
         新版微信把部分推送只放在内存中，不写入 biz_message。扫描由独立脚本
-        用 lldb 采集候选片段，恢复微信后再解析。失败时继续用上一次的缓存。
+        直接读取进程内存采集候选片段（不暂停微信），失败时才退回 lldb 附加。
+        失败时继续用上一次的缓存。
         """
         if not self.opt("memory_feed", False) or not self.opt("memory_scan", False):
             return

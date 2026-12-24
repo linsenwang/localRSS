@@ -2,11 +2,13 @@
 """从微信主进程内存里提取当前订阅号信息流（bizmsgresortv2h5 响应）。
 
 新版微信把订阅号推送留在了内存里的信息流缓存中，不写 biz_message 库；
-这里用 lldb 附加到 WeChat 进程，扫描可读可写内存里的文章 JSON 对象，
-把标题、链接、来源公众号、发布时间写到缓存文件，供 wechat_mp provider 补漏。
+这里扫描 WeChat 进程可读可写内存里的文章 JSON 对象，把标题、链接、
+来源公众号、发布时间写到缓存文件，供 wechat_mp provider 补漏。
 
-需要 lldb（Xcode 自带）和 /usr/bin/python3（lldb 的 Python 模块版本）。
-直接用 python3 运行时会自动切到 /usr/bin/python3 并设置 PYTHONPATH。
+优先用 tools/wechat_memory_reader.c 编译出的 helper（task_for_pid +
+mach_vm_read_overwrite，约 1 秒，不暂停微信）；helper 不可用时退回 lldb
+附加扫描（约 10 秒，期间微信会暂停响应）。直接用 python3 运行时会自动
+切到 /usr/bin/python3 并设置 lldb 的 PYTHONPATH。
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ import argparse
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import time
@@ -27,6 +30,10 @@ CHUNK_SIZE = 8 * 1024 * 1024
 MAX_OBJECT = 128 * 1024
 HEADER = re.compile(rb'\{\s*(\\?)"AppMsgId\1"\s*:')
 DECODER = json.JSONDecoder()
+HELPER_SRC = REPO / "tools" / "wechat_memory_reader.c"
+HELPER_ENT = REPO / "tools" / "wechat_memory_reader.entitlements"
+HELPER_BIN = REPO / "tools" / "wechat_memory_reader"
+FRAME = struct.Struct("<II")
 
 
 def _ensure_lldb():
@@ -236,6 +243,108 @@ def _capture(process, lldb, max_region_mb: int) -> list[bytes]:
     return list(dict.fromkeys(raw for raw in fragments if raw))
 
 
+def _helper_binary() -> Path | None:
+    """返回可用的内存读取 helper；源码变了或还没编译时就地编译并签名。"""
+    try:
+        fresh = HELPER_BIN.is_file() and HELPER_BIN.stat().st_mtime >= max(
+            HELPER_SRC.stat().st_mtime, HELPER_ENT.stat().st_mtime
+        )
+    except OSError:
+        return None
+    if fresh:
+        return HELPER_BIN
+    tmp = HELPER_BIN.with_name(f"{HELPER_BIN.name}.{os.getpid()}.tmp")
+    try:
+        subprocess.run(
+            ["/usr/bin/clang", "-O2", "-Wall", "-Wextra", "-o", str(tmp), str(HELPER_SRC)],
+            check=True, capture_output=True, text=True,
+        )
+        subprocess.run(
+            ["/usr/bin/codesign", "--force", "--sign", "-",
+             "--entitlements", str(HELPER_ENT), str(tmp)],
+            check=True, capture_output=True, text=True,
+        )
+        os.chmod(tmp, 0o755)
+        tmp.replace(HELPER_BIN)
+        return HELPER_BIN
+    except (OSError, subprocess.CalledProcessError):
+        tmp.unlink(missing_ok=True)
+        return None
+
+
+def _frames(stream):
+    while True:
+        head = stream.read(FRAME.size)
+        if len(head) < FRAME.size:
+            return
+        tag, size = FRAME.unpack(head)
+        if tag == 1:
+            data = stream.read(size)
+            if len(data) < size:
+                return
+            yield tag, data
+        else:
+            yield tag, size
+
+
+def _read_fragments_stream(stream):
+    """把 helper 的帧流还原成候选片段，分块和空洞语义与 _read_fragments 一致。"""
+    carry = b""
+    remaining = 0
+    for tag, payload in _frames(stream):
+        if tag == 0:
+            carry = b""
+            remaining = payload
+        elif tag == 2:
+            yield from _fragments(carry, len(carry))
+            carry = b""
+            remaining -= payload
+        else:
+            buf = carry + payload
+            remaining -= len(payload)
+            stop = len(buf) if remaining <= 0 else max(0, len(buf) - MAX_OBJECT)
+            yield from _fragments(buf, stop)
+            carry = buf[stop:]
+    if carry:
+        yield from _fragments(carry, len(carry))
+
+
+def _capture_helper(pid: int, max_region_mb: int) -> tuple[list[bytes], float] | None:
+    helper = _helper_binary()
+    if helper is None:
+        return None
+    try:
+        proc = subprocess.Popen(
+            [str(helper), str(pid), str(max_region_mb)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+    except OSError:
+        return None
+    t0 = time.monotonic()
+    try:
+        fragments = list(dict.fromkeys(
+            raw for raw in _read_fragments_stream(proc.stdout) if raw
+        ))
+        stderr = proc.stderr.read().decode("utf-8", "replace").strip()
+        rc = proc.wait()
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+    finally:
+        for pipe in (proc.stdout, proc.stderr):
+            try:
+                pipe.close()
+            except OSError:
+                pass
+    elapsed = time.monotonic() - t0
+    if rc != 0:
+        reason = stderr.splitlines()[-1] if stderr else f"退出码 {rc}"
+        print(f"[微信内存] 内存读取 helper 失败：{reason}，改用 lldb", file=sys.stderr)
+        return None
+    return fragments, elapsed
+
+
 def _articles(fragments: list[bytes], days: float) -> list[dict]:
     now = time.time()
     min_ts = now - days * 86400 if days > 0 else 0
@@ -297,25 +406,31 @@ def main() -> int:
         print("[微信内存] WeChat 没有运行，跳过", file=sys.stderr)
         return 0
 
-    lldb = _ensure_lldb()
-    debugger = lldb.SBDebugger.Create()
-    debugger.SetAsync(False)
-    target = debugger.CreateTarget("")
-    error = lldb.SBError()
     t0 = time.monotonic()
-    process = target.AttachToProcessWithID(debugger.GetListener(), pid, error)
-    if not error.Success():
-        print(f"[微信内存] 无法附加到 WeChat({pid})：{error.GetCString()}", file=sys.stderr)
-        return 1
-    try:
-        fragments = _capture(process, lldb, args.max_region_mb)
-    except RuntimeError as e:
-        print(f"[微信内存] {e}", file=sys.stderr)
-        return 1
-    finally:
-        process.Detach()
+    captured = _capture_helper(pid, args.max_region_mb)
+    if captured is not None:
+        fragments, read_elapsed = captured
+        mode = f"读取 {read_elapsed:.2f}s，不暂停微信"
+    else:
+        lldb = _ensure_lldb()
+        debugger = lldb.SBDebugger.Create()
+        debugger.SetAsync(False)
+        target = debugger.CreateTarget("")
+        error = lldb.SBError()
+        attach_at = time.monotonic()
+        process = target.AttachToProcessWithID(debugger.GetListener(), pid, error)
+        if not error.Success():
+            print(f"[微信内存] 无法附加到 WeChat({pid})：{error.GetCString()}", file=sys.stderr)
+            return 1
+        try:
+            fragments = _capture(process, lldb, args.max_region_mb)
+        except RuntimeError as e:
+            print(f"[微信内存] {e}", file=sys.stderr)
+            return 1
+        finally:
+            process.Detach()
+        mode = f"附加 {time.monotonic() - attach_at:.2f}s"
 
-    paused = time.monotonic() - t0
     items = _articles(fragments, args.days)
     out = Path(args.out).expanduser()
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -327,7 +442,7 @@ def main() -> int:
     tmp = out.with_suffix(out.suffix + ".tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
     tmp.replace(out)
-    print(f"[微信内存] 扫描 {pid} 用时 {time.monotonic() - t0:.2f}s（附加 {paused:.2f}s），"
+    print(f"[微信内存] 扫描 {pid} 用时 {time.monotonic() - t0:.2f}s（{mode}），"
           f"{len(items)} 篇 -> {out}", flush=True)
     return 0
 

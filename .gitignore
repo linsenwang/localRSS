@@ -12,5 +12,9 @@ __pycache__/
 *.pyc
 .venv/
 
+# 编译出的内存读取 helper
+tools/wechat_memory_reader
+tools/wechat_memory_reader.*.tmp
+
 # macOS
 .DS_Store
