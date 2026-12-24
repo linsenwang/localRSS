@@ -616,8 +616,7 @@ class WechatMpProvider(Provider):
         """可选：刷新前先扫一遍微信进程内存里的订阅号信息流。
 
         新版微信把部分推送只放在内存中，不写入 biz_message。扫描由独立脚本
-        用 lldb 完成（约十来秒，期间微信进程会短暂停住）；失败不致命，继续用
-        上一次的缓存，下一轮再来。
+        用 lldb 采集候选片段，恢复微信后再解析。失败时继续用上一次的缓存。
         """
         if not self.opt("memory_feed", False) or not self.opt("memory_scan", False):
             return
@@ -630,8 +629,6 @@ class WechatMpProvider(Provider):
                 return
         except OSError:
             pass
-        if subprocess.run(["pgrep", "-x", "WeChat"], capture_output=True).returncode != 0:
-            return
         script = Path(__file__).resolve().parents[2] / "tools" / "wechat_memory_scan.py"
         if not script.is_file():
             print(f"    [微信内存] 找不到扫描脚本：{script}", file=sys.stderr)
@@ -639,7 +636,8 @@ class WechatMpProvider(Provider):
         timeout = int(self.opt("memory_scan_timeout", 60) or 60)
         try:
             proc = subprocess.run(
-                ["/usr/bin/python3", str(script), "--out", str(path)],
+                ["/usr/bin/python3", str(script), "--out", str(path),
+                 "--days", str(self.opt("days", 7) or 0)],
                 capture_output=True, text=True, timeout=timeout,
             )
         except subprocess.TimeoutExpired:

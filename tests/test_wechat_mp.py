@@ -221,3 +221,15 @@ class WechatTests(unittest.TestCase):
         self.assertTrue(new.extra["via_memory"])
         self.assertFalse(next(i for i in items if i.title == "库里已有的").extra["via_memory"])
         self.download.assert_not_called()
+
+    def test_memory_scan_honors_window_and_cache_interval(self):
+        self.provider.options.update(memory_feed=True, memory_scan=True, days=21)
+        with patch.object(mp.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = ""
+            self.provider._scan_memory()
+            cmd = run.call_args.args[0]
+            self.assertEqual(cmd[cmd.index("--days") + 1], "21")
+            (self.root / "wechat.memory.json").write_text('{"items": []}')
+            self.provider._scan_memory()
+            run.assert_called_once()
