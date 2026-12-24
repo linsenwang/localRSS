@@ -208,6 +208,8 @@ def _make_provider(feed_cfg, cfg: Config):
             "exclude_keywords": cfg.exclude_keywords + feed_cfg.exclude_keywords,
             # 跨源去重要读另一个 feed 的 XML（见 ithome 的 dedupe_feed）
             "output_dir": str(cfg.output_dir),
+            # 同一个 provider 的不同源不能共用增量缓存。
+            "state_path": str(cfg.state_dir / f"{feed_cfg.id}.json"),
         },
     )
 

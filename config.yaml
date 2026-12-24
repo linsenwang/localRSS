@@ -306,7 +306,14 @@ feeds:
       days: 7
       fulltext: true
       max_fulltext_per_run: 30   # 一周十几篇，首轮一次补完
-      webview_cache: true  # 只补会话摘要里出现过的推送文章（链接从 Share Data 缓存取）
+      webview_cache: true  # 补会话摘要命中或从已关注订阅号信息流打开的文章
+      subscription_albums: true  # 从已关注订阅号的文章识别微信公开合集，补未写入消息库的文章
+      # 新版微信有些订阅号推送只留在主进程内存里的信息流缓存，消息库/合集都拿不到。
+      # 用 lldb 挂一下 WeChat 扫内存里的 bizmsgresortv2h5 响应（约 10 秒，期间微信会短暂停住），
+      # 另存到 state/wechat-mp.memory.json，provider 只采纳已关注号、时间/来源校验通过的图文。
+      memory_feed: true
+      memory_scan: true          # 每次刷新前扫一次；不想冻结微信可改 false，只读已有缓存
+      memory_scan_interval: 1200  # 缓存多少秒内不重复扫
       refresh_db:
         enabled: false   # provider 不自己解密；改由专用 helper（见 README）
         helper: /usr/local/libexec/wechat-refresh/wechat-refresh

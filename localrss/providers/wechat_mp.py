@@ -3,6 +3,8 @@
 数据来自 WeChat 4.x 解密后的 `wechat_decrypted/message/biz_message_*.db`：
 每个公众号在库里是一张 `Msg_<md5(username)>` 表，图文消息的 `message_content`
 是 zstd 压缩的 appmsg XML，标题和文章链接都在里面。
+新版订阅号信息流有些文章只有聚合摘要，另从微信公开合集、分享缓存和
+微信进程内存里的订阅号信息流补齐。
 
 默认还会用文章链接抓一次正文（`options.fulltext`），正文缓存在 state 里，
 每条只抓一次。`options.db_dir` 指向解密的 wechat 目录。
@@ -28,7 +30,8 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 from ..bridge import Bridge
-from ..models import Item
+from ..models import Item, sort_key
+from . import _wechat_albums as albums
 from . import register
 from .base import Provider
 
@@ -189,7 +192,7 @@ def _sanitize(fragment: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
-def _download(url: str) -> str:
+def _download(url: str, *, timeout: int = 30) -> str:
     req = Request(
         url,
         headers={
@@ -198,13 +201,12 @@ def _download(url: str) -> str:
             "Accept-Encoding": "identity",
         },
     )
-    with urlopen(req, timeout=30) as resp:
+    with urlopen(req, timeout=timeout) as resp:
         return resp.read().decode("utf-8", "replace")
 
 
-def _article_html(url: str) -> str:
-    """下载文章页并返回洗好的正文；文章被删/违规时抛 ContentUnavailable。"""
-    page = _download(url)
+def _article_html(page: str) -> str:
+    """返回洗好的正文；文章被删/违规时抛 ContentUnavailable。"""
     body = _js_content(page)
     if body is None:
         for hint in _GONE_HINTS:
@@ -322,6 +324,8 @@ class WechatMpProvider(Provider):
         self.helper_busy = False
         self._refresh_db()
         self._trigger_helper()
+        if not self.helper_busy:
+            self._scan_memory()
 
     def _trigger_helper(self) -> None:
         """让 launchd 里的专用 helper 现在就解密，并等它跑完再读库。
@@ -437,9 +441,15 @@ class WechatMpProvider(Provider):
 
     def postprocess(self, items: list[Item], bridge: Bridge | None) -> list[Item]:
         items = super().postprocess(items, bridge)
-        if not self.opt("fulltext", True):
-            return items
+        if self.opt("fulltext", True):
+            items = self._fulltext(items)
+        cutoff = self._cutoff()
+        if cutoff is not None:
+            items = self.drop_unless(items, lambda i: not i.published or i.published >= cutoff,
+                                     "打开的是窗口外的旧文章")
+        return sorted(items, key=sort_key, reverse=True)
 
+    def _fulltext(self, items: list[Item]) -> list[Item]:
         budget = int(self.opt("max_fulltext_per_run", 30))
         pending = [
             i for i in items
@@ -449,11 +459,14 @@ class WechatMpProvider(Provider):
             return items
 
         todo = pending[:budget]
+        pages = getattr(self, "_probed_pages", {})
         print(f"    [全文] 待补 {len(pending)} 篇，本次抓 {len(todo)} 篇")
         held: set[str] = set()
         for n, item in enumerate(todo, 1):
             try:
-                body = _article_html(item.link)
+                # 首轮识别合集时可能刚取过同一页。
+                page = pages.pop(_canonical_link(item.link), None) or _download(item.link)
+                body = _article_html(page)
             except ContentUnavailable as e:
                 # 文章被删/违规：重试也没用，标掉别再占配额，标题和链接照发
                 item.extra["no_fulltext"] = True
@@ -467,6 +480,11 @@ class WechatMpProvider(Provider):
                 print(f"    [全文] {n}/{len(todo)} 失败，本轮先不发：{item.title[:30]}：{e}",
                       file=sys.stderr)
             else:
+                if item.extra.get("webview_only"):
+                    # enterid 是打开时间。按文章实际发布时间排序、裁窗。
+                    stamp = re.search(r"""var (?:ct|create_time)\s*=\s*["'](\d{10})["']""", page)
+                    if stamp:
+                        item.published = datetime.fromtimestamp(int(stamp[1])).astimezone()
                 item.content = body
                 item.extra["fulltext"] = True
                 # 告诉 Store：这条的 content 是最终版，别被下一轮重新渲染的空正文覆盖
@@ -499,15 +517,12 @@ class WechatMpProvider(Provider):
         """清掉滚出时间窗口的旧条目，并按文章身份合并重复推送。"""
         cutoff = self._cutoff()
         if cutoff is not None:
-            items = [i for i in items if i.published is None or i.published >= cutoff]
+            # 点击可能比发文晚几天。缓存仍命中时暂存已识别的旧文，避免每轮重抓、归档。
+            opened = getattr(self, "_recent_opens", set())
+            items = [i for i in items if i.published is None or i.published >= cutoff
+                     or _canonical_link(i.link) in opened]
 
-        pushed = self._pushed_titles(self._db_dir())
-        items = [
-            i for i in items
-            if not i.extra.get("webview_only")
-            or " ".join((i.title or "").split()) in pushed
-        ]
-
+        # 会话摘要只保存最后一次推送。入库时已校验来源，新摘要不能删掉旧文章。
         # 同一篇文章被推送两次时 chksm/scene（甚至 http/https）不同，URL 和 id
         # 都不一样；按 __biz/mid/idx/sn 收敛成一条。
         best: dict[str, Item] = {}
@@ -561,78 +576,194 @@ class WechatMpProvider(Provider):
                     names.setdefault(username, username)
         return names
 
-    def _pushed_titles(self, db_dir: Path) -> set[str]:
-        """会话摘要里的标题 = 真正推送过的文章（brandsessionholder 是订阅号聚合会话）。"""
+    def _pushed_titles(self, db_dir: Path, names: dict[str, str]) -> set[tuple[str, str]]:
+        """摘要可能是「[4] 昵称: 标题」。同名文章必须匹配发送账号。"""
         session = db_dir / "session" / "session.db"
         if not session.exists():
             return set()
-        nicknames = set(self._accounts(db_dir).values())
-        out: set[str] = set()
+        out = set()
         try:
             con = sqlite3.connect(f"file:{session}?mode=ro", uri=True)
             rows = con.execute(
-                "select summary from SessionTable where summary is not null"
-                " and (username = 'brandsessionholder' or username like 'gh_%')"
+                "select username, summary from SessionTable where summary is not null"
+                " and (username in ('brandsessionholder','brandservicesessionholder')"
+                " or username like 'gh_%')"
             ).fetchall()
             con.close()
         except sqlite3.Error:
             return set()
-        for (summary,) in rows:
-            text = " ".join((summary or "").split())
-            for name in nicknames:
-                prefix = name + ": "
-                if text.startswith(prefix):
-                    text = text[len(prefix):]
+        for user, summary in rows:
+            text = _title(summary)
+            if user in names:
+                out.add((user, text))
+            text = re.sub(r"^\[\d+\]\s*", "", text)
+            for account, name in names.items():
+                if user in names and user != account:
+                    continue
+                if text.startswith((name + ":", name + "：")):
+                    out.add((account, text[len(name)+1:].strip()))
                     break
-            if text:
-                out.add(text)
         return out
+
+    def _memory_path(self) -> Path | None:
+        raw = self.options.get("memory_cache")
+        if raw:
+            return Path(str(raw)).expanduser()
+        state = self.common.get("state_path")
+        return Path(state).with_suffix(".memory.json") if state else None
+
+    def _scan_memory(self) -> None:
+        """可选：刷新前先扫一遍微信进程内存里的订阅号信息流。
+
+        新版微信把部分推送只放在内存中，不写入 biz_message。扫描由独立脚本
+        用 lldb 完成（约十来秒，期间微信进程会短暂停住）；失败不致命，继续用
+        上一次的缓存，下一轮再来。
+        """
+        if not self.opt("memory_feed", False) or not self.opt("memory_scan", False):
+            return
+        path = self._memory_path()
+        if path is None:
+            return
+        interval = float(self.opt("memory_scan_interval", 1200) or 0)
+        try:
+            if interval and path.is_file() and time.time() - path.stat().st_mtime < interval:
+                return
+        except OSError:
+            pass
+        if subprocess.run(["pgrep", "-x", "WeChat"], capture_output=True).returncode != 0:
+            return
+        script = Path(__file__).resolve().parents[2] / "tools" / "wechat_memory_scan.py"
+        if not script.is_file():
+            print(f"    [微信内存] 找不到扫描脚本：{script}", file=sys.stderr)
+            return
+        timeout = int(self.opt("memory_scan_timeout", 60) or 60)
+        try:
+            proc = subprocess.run(
+                ["/usr/bin/python3", str(script), "--out", str(path)],
+                capture_output=True, text=True, timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            print(f"    [微信内存] 扫描超时（{timeout}s），继续用已有缓存", file=sys.stderr)
+            return
+        except Exception as e:
+            print(f"    [微信内存] 扫描失败，继续用已有缓存：{e}", file=sys.stderr)
+            return
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip().splitlines()
+            print(f"    [微信内存] 扫描失败（退出码 {proc.returncode}）："
+                  f"{detail[-1] if detail else ''}", file=sys.stderr)
+            return
+        line = next((ln.strip() for ln in reversed(proc.stdout.splitlines()) if ln.strip()), "")
+        if line:
+            print(f"    {line}")
+
+    def _memory_articles(self, allowed: set[str], min_ts: int | None,
+                         subscribed: dict[str, str]):
+        """读取内存扫描缓存，只保留已关注、时间/来源校验通过的公网文章。"""
+        path = self._memory_path()
+        if path is None or not path.is_file():
+            return []
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            print(f"    [微信内存] 缓存读取失败：{e}", file=sys.stderr)
+            return []
+        rows = data.get("items") if isinstance(data, dict) else data
+        if not isinstance(rows, list):
+            return []
+        now = time.time()
+        best: dict[str, tuple[tuple, tuple[str, str, int, str]]] = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            title = _title(str(row.get("title") or ""))
+            if not title or len(title) > 200:
+                continue
+            try:
+                ts = int(row.get("datetime") or 0)
+            except (TypeError, ValueError):
+                continue
+            if not 0 < ts <= now + 3600 or (min_ts is not None and ts < min_ts):
+                continue
+            article = albums.public_article(str(row.get("url") or ""))
+            if not article:
+                continue
+            biz, _, link = article
+            username = subscribed.get(biz)
+            if not username or username not in allowed:
+                continue
+            source = str(row.get("source") or "").strip()
+            if source and source != username:
+                continue
+            if not row.get("json", True) and not source:
+                continue
+            mid = dict(parse_qsl(urlsplit(link).query)).get("mid")
+            if row.get("appmsgid") and str(row["appmsgid"]) != str(mid):
+                continue
+            key = _canonical_link(link)
+            rank = (bool(row.get("json", True)), bool(source), bool(row.get("show")))
+            old = best.get(key)
+            if old is None or rank > old[0]:
+                best[key] = (rank, (title, link, ts, username))
+        return [value for _, value in best.values()]
 
     def _webview_articles(self, db_dir: Path, allowed: set[str],
                           names: dict[str, str], min_ts: int | None,
-                          pushed: set[str]):
-        """从 Share Data 缓存里捞“推送过、但消息库没落盘”的文章（标题须在会话摘要里）。"""
+                          subscribed: dict[str, str]):
+        """接受会话摘要命中，或已关注订阅号的信息流入口。排除搜索、转发和广告。"""
         cache_dir = db_dir / "_webview"
         if not cache_dir.is_dir():
             return []
+        pushed = self._pushed_titles(db_dir, names)
         found = []
         for db in sorted(cache_dir.glob("*.db")):
             try:
                 con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
                 rows = con.execute(
-                    "select url, real_url, author, share_data from share_data_table"
+                    "select url, real_url, share_data from share_data_table"
                 ).fetchall()
                 con.close()
             except sqlite3.Error:
                 continue
-            for url, real_url, author, blob in rows:
+            for url, real_url, blob in rows:
                 if isinstance(blob, str):
                     blob = blob.encode("utf-8", "ignore")
-                pos = (blob or b"").find(b'{"alias"')
+                pos = (blob or b"").find(b'{')
                 if pos < 0:
                     continue
                 try:
                     data, _ = json.JSONDecoder().raw_decode(
                         blob[pos:].decode("utf-8", "ignore")
                     )
-                except (UnicodeDecodeError, ValueError):
+                    ts = int(data.get("enterid") or 0)
+                except (TypeError, ValueError):
                     continue
                 username = data.get("userName") or ""
                 if username not in allowed:
                     continue
-                ts = int(data.get("enterid") or 0)
-                if not ts or (min_ts is not None and ts < min_ts):
+                if not 0 < ts <= time.time() or (min_ts is not None and ts < min_ts):
                     continue
-                link = real_url or url or ""
-                if "mp.weixin.qq.com" not in link:
+                article = albums.public_article(real_url) or albums.public_article(url)
+                if not article:
                     continue
+                biz, _, link = article
                 title = _title(data.get("title") or data.get("digest") or "")
-                if not title or " ".join(title.split()) not in pushed:
+                from_feed = (str(data.get("scene")) == "90"
+                             and str(data.get("subscene")) == "236"
+                             and subscribed.get(biz) == username)
+                if not title or not (from_feed or (username, title) in pushed):
                     continue
                 found.append((title, link, ts, username))
         return found
 
+    def _probe_download(self, url: str, *, timeout: int) -> str:
+        page = _download(url, timeout=timeout)
+        if urlsplit(url).path == "/s":
+            self._probed_pages[_canonical_link(url)] = page
+        return page
+
     def fetch(self, bridge: Bridge | None, known_ids: set[str]) -> list[Item]:
+        self._probed_pages: dict[str, str] = {}
         if getattr(self, "helper_busy", False):
             # helper 还在写库：这一轮不读，避免读到解密到一半的文件。
             # 返回空列表 = 不新增条目，feed 继续用 state 里已有的内容。
@@ -650,7 +781,7 @@ class WechatMpProvider(Provider):
             allowed = {
                 u for u, nick in names.items() if u in only or nick in only
             }
-            unknown = only - allowed - set(names)
+            unknown = only - allowed - set(names.values())
             if unknown:
                 print(
                     f"[{self.type}] 忽略未找到的公众号: {', '.join(sorted(unknown))}",
@@ -662,6 +793,10 @@ class WechatMpProvider(Provider):
         candidates: dict[str, list[tuple[str, str, int, str]]] = {}
         cutoff = self._cutoff()
         min_ts = int(cutoff.timestamp()) if cutoff else None
+        subscribed = albums.subscriptions(db_dir, allowed)
+        use_albums = self.opt("subscription_albums", False)
+        seed_users = set(subscribed.values()) if use_albums else set()
+        older_links = []
         for db_path in sorted(message_dir.glob("biz_message_*.db")):
             with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as con:
                 tables = [
@@ -680,26 +815,62 @@ class WechatMpProvider(Provider):
                         f" WCDB_CT_message_content from \"{table}\""
                         f" where (local_type & 4294967295) = {APP_MSG_TYPE}"
                     )
-                    if min_ts is not None:
-                        # 时间窗口以外的不解压（省下每条一次 zstd 的开销）
-                        sql += f" and create_time >= {min_ts}"
-                    for create_time, raw, compression in con.execute(sql):
+                    recent = sql + (f" and create_time >= {min_ts}" if min_ts else "")
+                    found = False
+                    for create_time, raw, compression in con.execute(recent + " order by create_time desc"):
+                        found = True
                         for title, link in _articles(_decode(raw, compression)):
                             key = _canonical_link(link)
                             candidates.setdefault(key, []).append(
                                 (title, link, int(create_time), username)
                             )
+                    if not found and min_ts and username in seed_users:
+                        # 重建缓存时可能整周都没有落库。只用最后一条旧消息定位合集。
+                        row = con.execute(sql + " order by create_time desc limit 1").fetchone()
+                        if row:
+                            older_links.extend(link for _, link in _articles(_decode(*row[1:])))
 
-        webview_keys: set[str] = set()
+        # 补充源只添加新文章。同一篇的链接参数改变、消息库迟到，都沿用已发的 GUID。
+        previous = {_canonical_link(i.link): i for i in self.previous_items if i.link}
+        webview = []
         if self.opt("webview_cache", True):
-            pushed = self._pushed_titles(db_dir)
-            for title, link, ts, username in self._webview_articles(
-                db_dir, allowed, names, min_ts, pushed
+            webview = self._webview_articles(db_dir, allowed, names, min_ts, subscribed)
+        memory = self._memory_articles(allowed, min_ts, subscribed) if self.opt("memory_feed", False) else []
+        self._recent_opens = {_canonical_link(link) for _, link, _, _ in webview}
+        album_keys: set[str] = set()
+        if use_albums:
+            state = self.common.get("state_path")
+            path = Path(state).with_suffix(".albums.json") if state else None
+            # 首次运行没有合集缓存。按时间优先检查最新文章，不能依赖 SQLite 的行序。
+            sources = [(ts, link) for _, link, ts, _ in webview]
+            sources.extend((sort_key(i), i.link) for i in self.previous_items
+                           if not i.extra.get("via_album"))
+            sources.extend((rows[0][2], rows[0][1]) for rows in candidates.values())
+            sources.sort(key=lambda row: row[0], reverse=True)
+            links = [link for _, link in sources]
+            for title, link, ts, username in albums.updates(
+                path, subscribed, links + older_links, min_ts, self._probe_download
             ):
                 key = _canonical_link(link)
-                if key not in candidates:
-                    candidates[key] = [(title, link, ts, username)]
-                    webview_keys.add(key)
+                if key not in candidates and key not in previous:
+                    candidates[key] = [(_title(title), link, ts, username)]
+                    album_keys.add(key)
+
+        webview_keys: set[str] = set()
+        for title, link, ts, username in webview:
+            key = _canonical_link(link)
+            if key not in candidates and key not in previous:
+                candidates[key] = [(title, link, ts, username)]
+                webview_keys.add(key)
+        memory_keys: set[str] = set()
+        for title, link, ts, username in memory:
+            key = _canonical_link(link)
+            if key not in candidates and key not in previous:
+                candidates[key] = [(_title(title), link, ts, username)]
+                memory_keys.add(key)
+        if album_keys or webview_keys or memory_keys:
+            print(f"    [微信] 公开合集补到 {len(album_keys)} 篇，分享缓存补到 {len(webview_keys)} 篇，"
+                  f"内存信息流补到 {len(memory_keys)} 篇")
 
         items: dict[str, Item] = {}
         for key, options in candidates.items():
@@ -717,10 +888,10 @@ class WechatMpProvider(Provider):
                 titled = [o for o in options if o[0]] or options
                 chosen = min(titled, key=lambda o: o[1])
             title, link, create_time, username = chosen
-            item_id = "mp-" + hashlib.md5(link.encode()).hexdigest()
-            extra = {"from_fetch": True}
-            if key in webview_keys:
-                extra["webview_only"] = True
+            old = previous.get(key)
+            item_id = old.id if old else "mp-" + hashlib.md5(link.encode()).hexdigest()
+            extra = {"from_fetch": True, "webview_only": key in webview_keys,
+                     "via_album": key in album_keys, "via_memory": key in memory_keys}
             items[key] = Item(
                 id=item_id,
                 title=title,
