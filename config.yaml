@@ -313,7 +313,7 @@ feeds:
       # 另存到 state/wechat-mp.memory.json，provider 只采纳已关注号、时间/来源校验通过的图文。
       memory_feed: true
       memory_scan: true          # 每次刷新前扫一次；不想读微信内存可改 false，只读已有缓存
-      memory_scan_interval: 1200  # 缓存多少秒内不重复扫
+      memory_scan_interval: 0     # 0 = 每次刷新都扫（新 helper 约 0.3s，不再需要缓存）
       refresh_db:
         enabled: false   # provider 不自己解密；改由专用 helper（见 README）
         helper: /usr/local/libexec/wechat-refresh/wechat-refresh
