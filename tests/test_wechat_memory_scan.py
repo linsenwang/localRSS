@@ -31,6 +31,21 @@ def escaped(raw):
     return json.dumps(raw.decode())[1:-1].encode()
 
 
+def xml_message(titles=("头条", "次条", "第三篇")):
+    row = json.loads(message())
+    head = row["ContentUrl"]
+    items = []
+    for idx, title in enumerate(titles, 1):
+        url = head.replace("idx=1", f"idx={idx}")
+        items.append(f"<item><title><![CDATA[{title}]]></title>"
+                     f"<url><![CDATA[{url}]]></url>"
+                     f"<pub_time>{row['DateTime']}</pub_time></item>")
+    return (f'<msg>\n<appmsg appid=""><url><![CDATA[{head}]]></url>'
+            f'<mmreader><category type="20" count="{len(items)}"><name>测试号</name>{"".join(items)}</category>'
+            '<publisher><username>gh_one</username></publisher></mmreader></appmsg>'
+            '<fromusername><![CDATA[gh_one]]></fromusername></msg>').encode()
+
+
 def pack_frames(size, *parts):
     """按 helper 协议打包内存：区域头，随后是数据帧或空洞（整数）。"""
     out = struct.pack("<II", 0, size)
@@ -62,6 +77,34 @@ def process_for(buf):
 
 
 class ScanTests(unittest.TestCase):
+    def test_single_xml_without_json_requires_matching_article(self):
+        xml = xml_message(("单篇",))
+        item, = scan._articles(scan._capture(*process_for(xml), 16), 7)
+        self.assertEqual(item["title"], "单篇")
+        self.assertEqual(item["source"], "gh_one")
+        self.assertFalse(scan._articles([xml.replace(b"idx=1", b"idx=2", 1)], 7))
+        self.assertFalse(scan._articles([xml.replace(b"sn=abc", b"sn=def", 1)], 7))
+
+    def test_xml_completes_json_head_across_chunks_without_duplicates(self):
+        xml = xml_message()
+        buf = xml + b"\0" + message() + b"\0" + xml
+        with patch.object(scan, "MAX_OBJECT", len(xml)):
+            stream = io.BytesIO(pack_frames(len(buf), *split_at(buf, [2, len(xml) + 1])))
+            fragments = list(scan._read_fragments_stream(stream))
+        self.assertEqual(fragments.count(xml), 2)
+        items = scan._articles(fragments, 7)
+        self.assertEqual({r["title"] for r in items}, {"测试文章", "次条", "第三篇"})
+        self.assertTrue(all(r["source"] == "gh_one" and "private" not in r["url"]
+                            for r in items))
+
+    def test_xml_requires_matching_publisher_and_batch(self):
+        xml = xml_message()
+        self.assertFalse(scan._articles([xml.replace(b"gh_one", b"gh_other", 1)], 7))
+        mixed = xml.replace(b"mid=12&idx=2", b"mid=13&idx=2").replace(
+            b"AAA==&mid=12&idx=3", b"BBB==&mid=12&idx=3")
+        item, = scan._articles([xml[:-1], mixed], 7)
+        self.assertEqual(item["title"], "头条")
+
     def test_split_header_and_escaped_title(self):
         title = '标题 "带引号}  和\\路径" 📚'
         raw = escaped(message(Title=title))

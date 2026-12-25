@@ -2,7 +2,7 @@
 """从微信主进程内存里提取当前订阅号信息流（bizmsgresortv2h5 响应）。
 
 新版微信把订阅号推送留在了内存里的信息流缓存中，不写 biz_message 库；
-这里扫描 WeChat 进程可读可写内存里的文章 JSON 对象，把标题、链接、
+这里扫描 WeChat 进程可读可写内存里的文章 JSON 和图文 XML，把标题、链接、
 来源公众号、发布时间写到缓存文件，供 wechat_mp provider 补漏。
 
 优先用 tools/wechat_memory_reader.c 编译出的 helper（task_for_pid +
@@ -21,6 +21,7 @@ import struct
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
@@ -28,6 +29,7 @@ REPO = Path(__file__).resolve().parent.parent
 DEFAULT_OUT = REPO / "state" / "wechat-mp.memory.json"
 CHUNK_SIZE = 8 * 1024 * 1024
 MAX_OBJECT = 128 * 1024
+MSG_START, MSG_END = b"<msg>", b"</msg>"
 HEADER = re.compile(rb'\{\s*(\\?)"AppMsgId\1"\s*:')
 DECODER = json.JSONDecoder()
 HELPER_SRC = REPO / "tools" / "wechat_memory_reader.c"
@@ -163,8 +165,45 @@ def _clean_title(title: str) -> str:
     return title
 
 
+def _xml_records(raw: bytes):
+    """信息流 JSON 可能只有头条或已被清理。检查同一公众号的单篇及多图文消息。"""
+    root = ET.fromstring(raw)
+    source = root.findtext("fromusername")
+    reader = root.find("appmsg/mmreader")
+    if not source or reader is None or reader.findtext("publisher/username") != source:
+        return
+    items = reader.findall("category/item")
+    head = _article(root.findtext("appmsg/url"))
+    if not head:
+        return
+    for item in items:
+        article = _article(item.findtext("url"))
+        if not article or article[:2] != head[:2]:
+            continue
+        if len(items) == 1 and article[2] != head[2]:
+            continue
+        yield {
+            "url": article[3], "title": item.findtext("title"),
+            "source": source, "show": reader.findtext("category/name") or "",
+            "datetime": item.findtext("pub_time"), "appmsgid": head[1],
+            "json": False,
+        }
+
+
 def _fragments(buf: bytes, stop: int):
     """只采集起点在 stop 前的候选，保留跨块对象所需的后续字节。"""
+    # 与 JSON 一样，起点在 stop 前就处理，允许标签本身跨过 stop。
+    pos = 0
+    while pos < stop:
+        start = buf.find(MSG_START, pos, stop + len(MSG_START) - 1)
+        if start < 0:
+            break
+        pos = start + len(MSG_START)
+        end = buf.find(MSG_END, pos, start + MAX_OBJECT)
+        if (end >= 0 and buf.find(b"<mmreader>", pos, end) >= 0
+                and buf.find(b"\0", pos, end) < 0):
+            yield buf[start:end + len(MSG_END)]
+
     # 绝大多数块没有文章。两种格式共用一次字节查找，只在命中处检查对象头。
     pos = 0
     start = None
@@ -345,15 +384,25 @@ def _capture_helper(pid: int, max_region_mb: int) -> tuple[list[bytes], float] |
     return fragments, elapsed
 
 
+def _records(fragments: list[bytes]):
+    for raw in fragments:
+        try:
+            if raw.startswith(MSG_START):
+                yield from _xml_records(raw)
+            else:
+                rec = _record(raw)
+                if rec:
+                    yield rec
+        except (ET.ParseError, ValueError, TypeError, OverflowError, RecursionError):
+            continue
+
+
 def _articles(fragments: list[bytes], days: float) -> list[dict]:
     now = time.time()
     min_ts = now - days * 86400 if days > 0 else 0
     candidates: dict[str, tuple[tuple, dict]] = {}
-    for raw in fragments:
+    for rec in _records(fragments):
         try:
-            rec = _record(raw)
-            if not rec:
-                continue
             ts = int(rec["datetime"])
             if not 0 < ts <= now + 3600 or ts < min_ts:
                 continue
