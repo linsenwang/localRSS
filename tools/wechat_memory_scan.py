@@ -31,6 +31,7 @@ CHUNK_SIZE = 8 * 1024 * 1024
 MAX_OBJECT = 128 * 1024
 MSG_START, MSG_END = b"<msg>", b"</msg>"
 HEADER = re.compile(rb'\{\s*(\\?)"AppMsgId\1"\s*:')
+BATCH_HEADER = re.compile(rb'\{\s*(\\?)"BaseInfo\1"\s*:\s*\{\s*\1"AppMsgId\1"\s*:')
 DECODER = json.JSONDecoder()
 HELPER_SRC = REPO / "tools" / "wechat_memory_reader.c"
 HELPER_ENT = REPO / "tools" / "wechat_memory_reader.entitlements"
@@ -93,15 +94,20 @@ def _field(text: str, name: str):
     return int(m.group(1)) if m else None
 
 
-def _record(raw: bytes) -> dict | None:
+def _json_text(raw: bytes, escaped: bool) -> str:
     text = raw.decode("utf-8", "replace")
     # 有的对象嵌在 JSON 字符串里。交给标准库解外层转义，保留标题中的
     # 引号、反斜杠和 Unicode 代理对。片段末尾可能还有数组或其它字段。
+    if escaped:
+        text, _ = DECODER.raw_decode('"' + text + '"')
+    return text
+
+
+def _record(raw: bytes) -> dict | None:
     header = HEADER.match(raw)
     if not header:
         return None
-    if header[1]:
-        text, _ = DECODER.raw_decode('"' + text + '"')
+    text = _json_text(raw, bool(header[1]))
     try:
         data, _ = DECODER.raw_decode(text)
     except json.JSONDecodeError:
@@ -190,6 +196,39 @@ def _xml_records(raw: bytes):
         }
 
 
+def _batch_records(raw: bytes, escaped: bool):
+    """只补同批多图文。DetailInfo 也可能是多次独立发布的头条集合。"""
+    data, _ = DECODER.raw_decode(_json_text(raw, escaped))
+    base = data["BaseInfo"]
+    items = data.get("DetailInfo")
+    if not isinstance(items, list) or len(items) < 2:
+        return
+    mid = int(base["AppMsgId"])
+    biz = None
+    batch = []
+    for index, item in enumerate(items, 1):
+        if not isinstance(item, dict) or item.get("is_private"):
+            continue
+        article = _article(item.get("ContentUrl"))
+        if not article or article[1] != mid:
+            continue
+        idx = dict(parse_qsl(urlsplit(article[3]).query)).get("idx")
+        if idx != str(index) or item.get("ItemIndex") != index:
+            continue
+        if index == 1:
+            biz = article[0]
+        elif article[0] != biz:
+            continue
+        # 完整 JSON 的公开链接由 provider 再按 __biz 核对关注列表。
+        batch.append({
+            "url": article[3], "title": item.get("Title"),
+            "source": "", "show": "", "json": True, "appmsgid": mid,
+            "datetime": item.get("send_time") or base.get("CreateTime"),
+        })
+    if len(batch) >= 2:
+        yield from batch
+
+
 def _fragments(buf: bytes, stop: int):
     """只采集起点在 stop 前的候选，保留跨块对象所需的后续字节。"""
     # 与 JSON 一样，起点在 stop 前就处理，允许标签本身跨过 stop。
@@ -212,8 +251,15 @@ def _fragments(buf: bytes, stop: int):
         if marker < 0:
             break
         brace = buf.rfind(b"{", pos, marker)
+        # 只截取内层 BaseInfo 会丢掉后面的 DetailInfo，必须从外层起点跨块保留。
+        if brace >= 0:
+            outer = buf.rfind(b"{", max(pos, brace - 128), brace)
+            if outer >= 0 and BATCH_HEADER.match(buf, outer):
+                brace = outer
+            elif not HEADER.match(buf, brace):
+                brace = -1
         pos = marker + len(b"AppMsgId")
-        if brace < 0 or not HEADER.match(buf, brace):
+        if brace < 0:
             continue
         if start is not None:
             # detailInfo 自己也可能以 AppMsgId 开头，不能在嵌套对象前截断外层。
@@ -389,6 +435,8 @@ def _records(fragments: list[bytes]):
         try:
             if raw.startswith(MSG_START):
                 yield from _xml_records(raw)
+            elif batch := BATCH_HEADER.match(raw):
+                yield from _batch_records(raw, bool(batch[1]))
             else:
                 rec = _record(raw)
                 if rec:

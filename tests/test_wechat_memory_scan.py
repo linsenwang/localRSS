@@ -31,6 +31,18 @@ def escaped(raw):
     return json.dumps(raw.decode())[1:-1].encode()
 
 
+def appmsg_batch(mid=12):
+    row = json.loads(message(mid))
+    return {
+        "BaseInfo": {"AppMsgId": mid, "CreateTime": row["DateTime"] - 90},
+        "DetailInfo": [
+            {"Title": title, "ItemIndex": index, "send_time": row["DateTime"],
+             "ContentUrl": row["ContentUrl"].replace("idx=1", f"idx={index}")}
+            for index, title in enumerate(("头条", "次条", "第三篇"), 1)
+        ],
+    }
+
+
 def xml_message(titles=("头条", "次条", "第三篇")):
     row = json.loads(message())
     head = row["ContentUrl"]
@@ -77,6 +89,49 @@ def process_for(buf):
 
 
 class ScanTests(unittest.TestCase):
+    def test_batch_json_without_xml_or_feed_head(self):
+        batch = appmsg_batch()
+        del batch["DetailInfo"][2]["send_time"]
+        raw = json.dumps(batch, ensure_ascii=False).encode()
+        for data in (raw, escaped(raw)):
+            with self.subTest(escaped=data != raw), patch.object(scan, "MAX_OBJECT", len(data)):
+                # 分块时 BaseInfo 在 stop 之前，AppMsgId 在 stop 之后。
+                cut = len(data) + 5
+                buf = data + b"\0" + data
+                stream = io.BytesIO(pack_frames(len(buf), buf[:cut], buf[cut:]))
+                items = scan._articles(list(scan._read_fragments_stream(stream)), 7)
+                self.assertEqual([i["title"] for i in items], ["头条", "次条", "第三篇"])
+                self.assertEqual(items[1]["datetime"], batch["DetailInfo"][1]["send_time"])
+                self.assertEqual(items[2]["datetime"], batch["BaseInfo"]["CreateTime"])
+                self.assertTrue(all(i["json"] and "private" not in i["url"] for i in items))
+
+    def test_batch_coexists_with_feed_and_adjacent_batches(self):
+        raw = json.dumps([{"AppMsg": appmsg_batch(12)}, {"AppMsg": appmsg_batch(13)}]).encode()
+        buf = raw + b"\0" + message() + b"\0" + xml_message()
+        items = scan._articles(scan._capture(*process_for(buf), 16), 7)
+        self.assertEqual(len(items), 6)
+        self.assertEqual({i["title"] for i in items if i["mid"] == 12},
+                         {"测试文章", "次条", "第三篇"})
+
+    def test_batch_rejects_unrelated_heads_private_and_invalid_entries(self):
+        batch = appmsg_batch()
+        second, third = batch["DetailInfo"][1:]
+        second["ContentUrl"] = second["ContentUrl"].replace("mid=12", "mid=13")
+        third["ContentUrl"] = third["ContentUrl"].replace("AAA==", "BBB==")
+        self.assertEqual(scan._articles([json.dumps(batch).encode()], 7), [])
+        for override in ({"ItemIndex": 1}, {"is_private": 1},
+                         {"ContentUrl": json.loads(message())["ContentUrl"]}):
+            batch = appmsg_batch()
+            batch["DetailInfo"][1].update(override)
+            items = scan._articles([json.dumps(batch).encode()], 7)
+            self.assertEqual([i["title"] for i in items], ["头条", "第三篇"])
+
+    def test_truncated_batch_cannot_borrow_fields_from_neighbor(self):
+        raw = json.dumps(appmsg_batch()).encode()
+        buf = raw[:-2] + b"\0" + message(13)
+        item, = scan._articles(scan._capture(*process_for(buf), 16), 7)
+        self.assertEqual(item["mid"], 13)
+
     def test_single_xml_without_json_requires_matching_article(self):
         xml = xml_message(("单篇",))
         item, = scan._articles(scan._capture(*process_for(xml), 16), 7)
