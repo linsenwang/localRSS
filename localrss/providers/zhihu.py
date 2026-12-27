@@ -203,6 +203,45 @@ __PAGE_CHECK__
 })()
 """
 
+# 右上角铃铛有三个独立的未读计数。只对有红点的分组执行网页同款「已读」操作。
+# 首页可能在其他源抓全文前就已预取，清除前再核对最新一条（含合并人数）。
+CLEAR_BADGE_JS = r"""
+(async () => {
+  try {
+__PAGE_CHECK__
+    const tabs = ['default', 'follow', 'vote_thank'];
+    const fields = tabs.map(tab => tab + '_notifications_count');
+    const options = { credentials: 'include', cache: 'no-store', redirect: 'error',
+                      signal: AbortSignal.timeout(8000) };
+    const me = await fetch('/api/v4/me?include=' + fields.join(','), options);
+    if (!me.ok) throw new Error('me HTTP ' + me.status);
+    const counts = await me.json();
+    if (!fields.every(field => Number.isInteger(counts[field]))) {
+      throw new Error('未取得通知计数');
+    }
+    const unread = tabs.filter((tab, i) => counts[fields[i]] > 0);
+    if (!unread.length) return { ok: true };
+
+    const recent = await fetch('__RECENT__', options);
+    if (!recent.ok) throw new Error('recent HTTP ' + recent.status);
+    const head = (await recent.json()).data[0];
+    if (!head || 'zhihu-notif:' + head.id !== __ID__ || (head.merge_count || 0) !== __MERGE__) {
+      return { ok: false, error: '抓取后通知有变化，留到下轮处理' };
+    }
+    const results = await Promise.allSettled(unread.map(async tab => {
+      const r = await fetch('/api/v4/notifications/v2/' + tab + '/actions/readall',
+                            { ...options, method: 'POST' });
+      if (!r.ok) throw new Error(tab + ' HTTP ' + r.status);
+    }));
+    const failed = results.find(result => result.status === 'rejected');
+    if (failed) throw failed.reason;
+    return { ok: true, cleared: unread };
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+})()
+""".replace("__PAGE_CHECK__", PAGE_CHECK_JS)
+
 # 通知中心的列表接口。返回的字段和动态那边完全不同，所以在浏览器里就压平成
 # 一条只带展示所需字段的扁平结构（原始数据一条好几 KB，整个搬回来太重）。
 NOTIFICATIONS_EXTRACT_JS = r"""
@@ -1202,6 +1241,23 @@ class ZhihuProvider(Provider):
         return items
 
     # ---------- 通知中心 ----------
+
+    def after_save(self, items: list[Item], bridge: Bridge | None) -> None:
+        if (not items or bridge is None or self.mode != MODE_NOTIFICATIONS
+                or self.entry_name() != "all" or self.opt("clear_badge") is not True):
+            return
+        script = (CLEAR_BADGE_JS.replace("__RECENT__", self._first_url(1))
+                  .replace("__MERGE__", str(items[0].extra["merge_count"]))
+                  .replace("__ID__", json.dumps(items[0].id)))
+        try:
+            result = bridge.evaluate(script)
+        except BridgeError as e:
+            result = {"error": str(e)}
+        if not isinstance(result, dict) or not result.get("ok"):
+            detail = result.get("error") if isinstance(result, dict) else None
+            print(f"    [知乎] 未能清除全部通知红点：{detail or '没有返回结果'}", file=sys.stderr)
+        elif result.get("cleared"):
+            print("    [知乎] 已清除通知红点", file=sys.stderr)
 
     _skip_probe = False
 

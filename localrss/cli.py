@@ -343,6 +343,7 @@ def _run_feed(feed_cfg, cfg: Config, bridge: Bridge | None, force: bool = False,
         image_url=provider.feed_image(bridge),
     )
     changed = feed_mod.write_if_changed(output_path, rss)
+    provider.after_save(items, bridge)
     return {
         "path": str(output_path),
         "changed": changed,

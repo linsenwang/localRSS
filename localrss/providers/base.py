@@ -134,6 +134,9 @@ class Provider:
 
     # ---------- 可选 ----------
 
+    def after_save(self, items: list[Item], bridge: Bridge | None) -> None:
+        """state 和 RSS 保存成功后调用，含内容未变的轮次。items 是本轮抓取结果。"""
+
     def setup(self, bridge: Bridge) -> None:
         """切换到正确的标签页；默认实现足够，一般不用改。"""
         if not self._try_lightweight(bridge):

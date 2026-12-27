@@ -253,6 +253,7 @@ feeds:
     options:
       mode: notifications
       entry_name: all
+      clear_badge: true  # RSS 保存成功后清除知乎铃铛红点，仅 all 生效，不影响私信
       probe_limit: 5
 
   # ---- B 站消息中心（谁赞了/回复了/@了你）----

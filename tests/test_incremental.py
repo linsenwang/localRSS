@@ -1,12 +1,16 @@
 """增量检查、同页并发及局部失败回退。"""
 
+import tempfile
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
+from pathlib import Path
 from unittest.mock import Mock, patch
 
-from localrss.bridge import Bridge, StopRequested
+from localrss import cli
+from localrss.bridge import Bridge, BridgeError, StopRequested
+from localrss.config import load_config
 from localrss.models import Item
 from localrss.providers import zhihu
 from localrss.providers.bilibili_notify import BilibiliNotifyProvider
@@ -27,6 +31,42 @@ class NotificationTests(unittest.TestCase):
         cache = patch.dict(zhihu._AVATAR_CACHE, {"me": "me.jpg", "member:a": "a.jpg"})
         cache.start()
         self.addCleanup(cache.stop)
+
+    def test_badge_only_for_enabled_nonempty_all_notifications(self):
+        items = self.provider.previous_items
+        self.provider.after_save(items, self.bridge)
+        self.provider.options["clear_badge"] = True
+        self.provider.after_save([], self.bridge)
+        self.provider.options["entry_name"] = "like"
+        self.provider.after_save(items, self.bridge)
+        self.provider.options.update(mode="activities", entry_name="all")
+        self.provider.after_save(items, self.bridge)
+        self.bridge.evaluate.assert_not_called()
+
+    def test_badge_checked_after_successful_write_even_when_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.yaml"
+            config.write_text("feeds:\n  - {id: bell, type: zhihu, options: {mode: notifications}}\n")
+            cfg = load_config(config)
+            self.provider.options["clear_badge"] = True
+            self.provider.setup = Mock()
+
+            def refresh():
+                self.provider._first_page = {"ok": True, "items": self.rows}
+                return cli._run_feed(cfg.feeds[0], cfg, self.bridge, provider=self.provider)
+
+            with patch.object(cli.feed_mod, "write_if_changed", side_effect=OSError), self.assertRaises(OSError):
+                refresh()
+            self.bridge.evaluate.assert_not_called()
+            self.bridge.evaluate.side_effect = [BridgeError("offline"), {"ok": True}]
+            with redirect_stderr(StringIO()) as log:
+                self.assertTrue(refresh()["changed"])
+                self.assertFalse(refresh()["changed"])
+            self.assertIn("offline", log.getvalue())
+            self.assertEqual(self.bridge.evaluate.call_count, 2)
+            for call in self.bridge.evaluate.call_args_list:
+                self.assertIn("/actions/readall", call.args[0])
+                self.assertIn("zhihu-notif:0", call.args[0])
 
     def test_prefetched_short_page_unchanged(self):
         first = zhihu.ZhihuProvider({"token": "a"})
