@@ -71,16 +71,25 @@ class LikeDigestTests(unittest.TestCase):
         self.assertEqual(self.refresh(16)["new_visible"], 1)
         self.assertEqual(self.ids[1:], old_ids)
 
-    def test_existing_history_stays_and_multiple_targets_share_one_digest(self):
+    def test_existing_history_stays_and_multiple_targets_share_one_weekly_digest(self):
+        self.feed.options["like_digest_hours"] = 7 * 24
         self.state.save([notice(3, link=ARTICLE), notice(2), notice(1)])
         self.assertEqual(self.refresh(1)["new_visible"], 0)
         self.assertEqual(len(self.ids), 3)
-        self.assertFalse(self.refresh(2, notice(4, actor="甲<&"), notice(5, "赞同了你的文章", ARTICLE))["changed"])
-        self.assertEqual(self.refresh(8)["new_visible"], 1)
+        history = self.ids
+        start = 2
+        due = start + 7 * 24
+        self.assertFalse(self.refresh(start, notice(4, actor="甲<&"))["changed"])
+        self.assertFalse(self.refresh(start + 6)["changed"])
+        self.assertFalse(self.refresh(due - 1, notice(5, "赞同了你的文章", ARTICLE))["changed"])
+        self.assertEqual(self.ids, history)
+        self.assertEqual(self.refresh(due)["new_visible"], 1)
+        self.assertEqual(self.ids[1:], history)
         summary = self.entries[0]
         self.assertEqual(summary.findtext("title"), "收到 2 个赞：2 条内容")
         for text in (ANSWER, ARTICLE, "甲&lt;&amp;", "用户5"):
             self.assertIn(text, summary.findtext("description"))
+        self.assertFalse(self.refresh(due + 1)["changed"])
 
     def test_first_batch_deleted_targets_and_disabled_option(self):
         self.refresh(1, notice(4, link=""), notice(3, link=""), notice(2), notice(1))
