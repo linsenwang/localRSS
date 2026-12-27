@@ -237,7 +237,9 @@ def _run_feed(feed_cfg, cfg: Config, bridge: Bridge | None, force: bool = False,
     known = set() if force else before_ids
 
     items = provider.fetch(bridge, known)
-    merged, added = store.merge_items(before, items)
+    # --force 只绕过抓取时的增量检查。后处理仍需区分已发布的通知和新通知。
+    provider.previous_items = before
+    merged, added = store.merge_items(before, items, trim_history=provider.trim_history)
 
     # 跨窗口的去重指纹：窗口内的对比靠条目本身，窗口外的靠这份表
     # （条目会被 history 裁掉，表不会 —— 见 providers/zhihu.py 的 _dedupe_by_content）

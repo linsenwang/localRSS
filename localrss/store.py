@@ -68,7 +68,8 @@ class Store:
         self.save(items)
         return items, added
 
-    def merge_items(self, before: list[Item], new_items: list[Item]) -> tuple[list[Item], int]:
+    def merge_items(self, before: list[Item], new_items: list[Item], *,
+                    trim_history=None) -> tuple[list[Item], int]:
         """复用本轮快照，后处理完成后再保存。隔离可变字段以保留归档原文。"""
         existing = {i.id: i for i in deepcopy(before)}
         added = 0
@@ -95,8 +96,9 @@ class Store:
                     item.content = old.content
             existing[item.id] = item
 
-        items = sorted(existing.values(), key=sort_key, reverse=True)[: self.history]
-        return items, added
+        items = sorted(existing.values(), key=sort_key, reverse=True)
+        window = trim_history(items, self.history) if trim_history else items[:self.history]
+        return window, added
 
     def save(self, items: list[Item]) -> None:
         self._ensure_seen()

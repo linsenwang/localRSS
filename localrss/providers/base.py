@@ -54,7 +54,7 @@ class Provider:
         self.options = dict(options or {})
         # 与具体站点无关的公共配置（目前只有全局关键词过滤）
         self.common = dict(common or {})
-        # 只读快照，首次运行和 --force 均为空。
+        # 只读快照。--force 在预取和抓取期间置空，后处理时恢复。
         self.previous_items: list[Item] = []
         #: postprocess 自己新造出来的条目数（比如图片合集）。
         #: fetch 抓到的新增走返回值，这个用来认「没抓到新动态、但 RSS 里多了内容」的情况。
@@ -187,6 +187,10 @@ class Provider:
         所以成员滚出窗口时不必再单独归档一份 —— 内容没丢，只是换了地方。
         """
         return set()
+
+    def trim_history(self, items: list[Item], limit: int) -> list[Item]:
+        """合并后按时间从新到旧保留历史。等待汇总的通知可以单独保留。"""
+        return items[:limit]
 
     def prune_superseded(self, items: list[Item]) -> list[Item]:
         """剔掉不该再留在 state 里的旧条目；默认什么都不做。
