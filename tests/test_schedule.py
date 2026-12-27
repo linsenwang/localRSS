@@ -34,6 +34,7 @@ class ScheduleTests(unittest.TestCase):
         bridge.chmod(0o755)
         (self.root / "rss.py").write_text(
             "import os, sys\n"
+            "assert 'LOCAL_RSS_CHANGE_FILE' not in os.environ\n"
             "with open('calls', 'a') as f: print('called', os.environ['LOCAL_RSS_SCHEDULED'], file=f)\n"
             "sys.exit(int(os.environ['TEST_STATUS']))\n"
         )
@@ -61,3 +62,7 @@ class ScheduleTests(unittest.TestCase):
     def test_failed_run_can_retry_immediately(self):
         self.assertEqual(self.refresh(status=2), 1)
         self.assertEqual(self.refresh(), 2)
+
+    def test_partial_failure_still_counts_as_completed(self):
+        self.assertEqual(self.refresh(status=1), 1)
+        self.assertEqual(self.refresh(), 1)

@@ -99,6 +99,39 @@ class NotificationTests(unittest.TestCase):
                 self.assertEqual(len(items), 5)
                 self.assertTrue(items[0].extra["full_scan_at"])
 
+    def test_new_prefix_reuses_probe_without_resetting_full_scan(self):
+        self.provider.options.update(limit=6, probe_limit=5)
+        self.rows.extend([{"id": "4", "created": 96}, {"id": "5", "created": 95}])
+        self.provider.previous_items = [zhihu._notification_item(r, "all") for r in self.rows]
+        known = {i.id for i in self.provider.previous_items}
+        last_scan = int(time.time()) - 3600
+        self.provider.previous_items[0].extra.update(full_scan_at=last_scan, scan_limit=6)
+        new = [{"id": "b", "created": 102}, {"id": "a", "created": 101}]
+        self.bridge.evaluate.return_value = {"ok": True, "items": new + self.rows[:3]}
+        items = self.provider.fetch(self.bridge, known)
+        self.bridge.evaluate.assert_called_once()
+        self.assertEqual([i.id for i in items[:2]], ["zhihu-notif:b", "zhihu-notif:a"])
+        self.assertEqual(items[0].extra["full_scan_at"], last_scan)
+        self.assertEqual(items[0].extra["scan_limit"], 6)
+
+    def test_new_prefix_with_uncertain_overlap_restarts_at_full_limit(self):
+        self.provider.options.update(limit=5, probe_limit=4)
+        self.provider.previous_items.append(zhihu._notification_item({"id": "4", "created": 96}, "all"))
+        self.head["scan_limit"] = 5
+        new = {"id": "new", "created": 101}
+        a, b, c, d = self.rows
+        for recent in ([new, a, dict(b, merge_count=2), c], [new, a, c, d],
+                       [dict(new, created=99), a, b, c], [new, new, a, b],
+                       [dict(new, id=""), a, b, c]):
+            with self.subTest(recent=recent):
+                self.bridge.reset_mock()
+                self.bridge.evaluate.side_effect = [
+                    {"ok": True, "items": recent}, {"ok": True, "items": self.rows},
+                ]
+                self.provider.fetch(self.bridge, self.known)
+                self.assertEqual(self.bridge.evaluate.call_count, 2)
+                self.assertIn("limit=5&offset=0", self.bridge.evaluate.call_args.args[0])
+
     def test_expired_or_missing_cache_never_probes(self):
         self.head["full_scan_at"] = time.time() - 7201
         self.assertEqual(self.provider._probe_limit(), 0)

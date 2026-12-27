@@ -204,25 +204,12 @@ ensure_webbridge() {
 
 ensure_webbridge || exit 1
 
-# 透传参数：run.sh zhihu-kvxjr369f 等
-change_file="$(mktemp "${TMPDIR:-/tmp}/local-rss-changed.XXXXXXXX")" || exit 1
-trap 'rm -f "$change_file"' EXIT
-LOCAL_RSS_SCHEDULED="$scheduled" LOCAL_RSS_CHANGE_FILE="$change_file" "$PYTHON" "$SCRIPT_DIR/rss.py" "$@"
+# 抓取和 WebSub 通知完成即退出，不再等待阅读器同步。
+LOCAL_RSS_SCHEDULED="$scheduled" "$PYTHON" "$SCRIPT_DIR/rss.py" "$@"
 ec=$?
 
-# 退出码 1 = 部分源失败，但其余源已经写完、hub 也通知过了。这种也要让阅读器
-# 刷新 —— 否则一个源抽风就会把整轮更新挡在阅读器外面。
-if [ "$ec" -eq 0 ] || [ "$ec" -eq 1 ]; then
-  if [ "$scheduled" -eq 1 ]; then
-    printf '%s\n%s\n' "$$" "$(date +%s)" > "$LOCK_FILE"
-  fi
-  if [ -s "$change_file" ]; then
-    # 推送与菜单栏交接都有限时，阅读器异常不改变抓取退出码。
-    "$PYTHON" -m localrss.reader "$change_file" 9>&- || log "请求 NetNewsWire 刷新失败"
-  else
-    log "RSS 未变化，跳过 NetNewsWire 刷新"
-  fi
-else
-  log "抓取未完成（退出码 ${ec}），跳过 NetNewsWire 刷新"
+# 退出码 1 表示部分源失败，其余源已经完成，也计入定时去重。
+if [ "$scheduled" -eq 1 ] && { [ "$ec" -eq 0 ] || [ "$ec" -eq 1 ]; }; then
+  printf '%s\n%s\n' "$$" "$(date +%s)" > "$LOCK_FILE"
 fi
 exit "$ec"

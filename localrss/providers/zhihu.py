@@ -1328,7 +1328,17 @@ class ZhihuProvider(Provider):
             return None
         if len(recent) != probe:
             return None
-        for item, old in zip(recent, history):
+        # 新通知只插在最前面、后面至少连续三条与上轮开头完全一致时，
+        # 短页已覆盖新增区间，无需再请求完整首页和下一页。
+        start = next((i for i, item in enumerate(recent) if item.id in known_ids), probe)
+        if start:
+            if probe - start < 3 or len({item.id for item in recent}) != probe:
+                return None
+            for item, following in zip(recent[:start], recent[1:]):
+                if (item.id == "zhihu-notif:" or not item.published or not following.published
+                        or item.published <= following.published):
+                    return None
+        for item, old in zip(recent[start:], history):
             if item.id not in known_ids:
                 return None
             # 排除本地附加的扫描时间等字段，同时核对正文、动作和合并人数。
@@ -1336,6 +1346,10 @@ class ZhihuProvider(Provider):
                 return None
             if replace(item, extra=old.extra) != old:
                 return None
+        if start:
+            # 新头条接续上次完整检查的时限，持续有新消息也不能推迟复查。
+            head = history[0].extra
+            recent[0].extra.update(full_scan_at=head["full_scan_at"], scan_limit=head["scan_limit"])
         return recent
 
     def _fetch_notifications(self, bridge: Bridge, known_ids: set[str]) -> list[Item]:
@@ -1346,8 +1360,7 @@ class ZhihuProvider(Provider):
         attempts = int(self.opt("list_retries", 2)) + 1
         delay_s = float(self.opt("list_retry_delay_s", 15))
 
-        # 短页只用于验证。出现新消息、合并通知变动、条数不足时，仍从原始
-        # limit 的第一页开始，不能沿用短页游标或消耗 max_pages 配额。
+        # 短页无法确认增量时从完整首页重抓，不沿用短页游标或消耗 max_pages 配额。
         if max_pages > 0:
             recent = self._probe_notifications(bridge, known_ids, entry)
             if recent is not None:

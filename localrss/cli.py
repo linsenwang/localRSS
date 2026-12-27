@@ -349,7 +349,8 @@ def _run_feed(feed_cfg, cfg: Config, bridge: Bridge | None, force: bool = False,
     return {
         "path": str(output_path),
         "changed": changed,
-        "digest": hashlib.sha256(rss.encode("utf-8")).hexdigest() if changed else None,
+        "digest": (hashlib.sha256(rss.encode("utf-8")).hexdigest()
+                   if changed and os.environ.get("LOCAL_RSS_CHANGE_FILE") else None),
         "total": len(visible),
         "added": added,
         "new_visible": new_visible,
@@ -735,7 +736,7 @@ def main(argv: list[str] | None = None) -> int:
                 # 编辑、合集、补全也可能改变订阅。仅 state 变化时不唤醒下游。
                 if r["changed"]:
                     changed = True
-                    if _notify_hub(feed_cfg, cfg) and (feed_cfg.hub_url or cfg.hub_url):
+                    if _notify_hub(feed_cfg, cfg) and r.get("digest") and (feed_cfg.hub_url or cfg.hub_url):
                         published[_feed_url(cfg, feed_cfg)] = r["digest"]
                     # 桌面提醒仍只报真正新增的可见内容。
                     if r["new_visible"] and (r["added"] or r["derived"] or r["released"]):
@@ -776,7 +777,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if interrupted:
         return 130
-    # run.sh 用独立的标记文件判断是否刷新阅读器，不依赖日志文案或退出码。
+    # 仅当外部调用方明确指定路径时导出本轮更新标记。
     marker = os.environ.get("LOCAL_RSS_CHANGE_FILE")
     if changed and marker:
         try:
