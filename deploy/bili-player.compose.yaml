@@ -1,0 +1,47 @@
+# 工作目录包含 localrss、output（原试播条目）、player.key 和 .env。
+# 用宿主机网络让 Python 只监听 127.0.0.1，私网 HTTPS 由 Tailscale Serve 终止。
+services:
+  player:
+    image: python:3-alpine
+    restart: unless-stopped
+    network_mode: host
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    working_dir: /app
+    volumes:
+      - ./localrss:/app/localrss:ro
+      - ./output:/app/output:ro
+      - ./player.key:/app/player.key:ro
+    command:
+      - python
+      - -B
+      - -m
+      - localrss.bili_player
+      - --port
+      - "8670"
+      - --tailnet-ip
+      - "${TAILNET_IP:?missing TAILNET_IP}"
+      - --https-host
+      - "${HTTPS_HOST:?missing HTTPS_HOST}"
+      - --key-file
+      - /app/player.key
+      - --video
+      - "${BVID:?missing BVID}"
+    # 每天实际验证一次 HTTPS 证书和单条订阅，不触发视频请求。
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "from urllib.request import urlopen; assert b'/embed/${BVID}' in urlopen('https://${HTTPS_HOST}/trial.xml',timeout=20).read()"
+      start_period: 2m
+      start_interval: 10s
+      interval: 24h
+      timeout: 30s
+      retries: 1
+    logging:
+      options:
+        max-size: 2m
+        max-file: "2"

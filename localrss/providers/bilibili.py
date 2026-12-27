@@ -13,7 +13,9 @@ import html
 import re
 import sys
 from datetime import datetime
+from pathlib import Path
 
+from ..bili_video import BV, VIDEO_CARD_RE as _VIDEO_CARD_RE, VIDEO_URL, read_player_key, video_token
 from ..bridge import Bridge
 from ..models import Item, sort_key
 from . import register
@@ -29,7 +31,6 @@ API_SPACE = "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space"
 OPUS_FEATURES = "features=itemOpusStyle"
 DYNAMIC_URL = "https://t.bilibili.com/"
 BILIBILI_LIGHT_URL = "https://www.bilibili.com/robots.txt"
-VIDEO_URL = "https://www.bilibili.com/video/"
 PLAYER_URL = "https://player.bilibili.com/player.html"
 # 移动版播放页：用另一套播放器（mplayer.js），喂渐进式 mp4，iOS 能播；
 # 代价是它在 <video> 上写死了 playsinline，iOS 拿不到原生全屏入口。
@@ -44,6 +45,8 @@ NEW_PLAYER_URL = "https://www.bilibili.com/blackboard/player.html"
 #: desktop 严格按官方文档的参数来（https://player.bilibili.com/player.html）：
 #: 只使用文档列出的 bvid / p / autoplay / danmaku / poster，不用未文档化的 high_quality
 PLAYER_STYLES = {
+    # 移动页用参数是否为非空字符串判断自动播放，连 "0" 都会开启。
+    # html5player 在移动设备上可能跳转到该页，所以两者都省略 autoplay。
     "mobile": MOBILE_PLAYER_URL + "?bvid={bvid}&page=1&as_wide=1&high_quality=1&danmaku=0",
     "desktop": PLAYER_URL + "?bvid={bvid}&p=1&autoplay=0&danmaku=0&poster=1",
     "html5player": HTML5_PLAYER_URL + "?bvid={bvid}&page=1&as_wide=1&high_quality=1&danmaku=0",
@@ -258,21 +261,23 @@ def _player_style(value) -> str:
         return "mobile"
     alias = {"player": "desktop", "html5": "html5player", "new": "newplayer"}
     text = alias.get(text, text)
-    return text if text in PLAYER_STYLES else "mobile"
+    return text if text in PLAYER_STYLES or text == "self_hosted" else "mobile"
 
 
-def _player_iframe(bvid: str, style: str = "mobile") -> str:
+def _player_iframe(bvid: str, style: str = "mobile", title: str = "") -> str:
     """B 站官方嵌入式播放器，让阅读器里能直接播。
 
-    allow 里显式声明 fullscreen：跨域 iframe 要用 Fullscreen API 必须有这个权限策略，
-    只靠老式的 allowfullscreen 属性在 WKWebView 下不一定生效。
+    保留数字宽高供过滤内联样式的阅读器使用。跨域全屏同时声明权限和旧属性，
+    兼容 WKWebView。
     """
     template = PLAYER_STYLES.get(style) or PLAYER_STYLES["mobile"]
     src = template.format(bvid=bvid)
     return (
         f'<iframe src="{_esc(src)}" width="640" height="360" frameborder="0"'
-        f' allow="autoplay; fullscreen; encrypted-media; picture-in-picture"'
-        f' allowfullscreen="true" scrolling="no"></iframe>'
+        f' title="{_esc(title or "哔哩哔哩视频")}" loading="lazy"'
+        ' style="display:block;width:100%;height:auto;aspect-ratio:16/9;border:0"'
+        ' allow="autoplay \'none\'; fullscreen; encrypted-media; picture-in-picture"'
+        ' allowfullscreen="true" scrolling="no"></iframe>'
     )
 
 
@@ -306,13 +311,6 @@ def _bvids(o: dict) -> list[str]:
     return out
 
 
-def _bvids_of(item: Item) -> list[str]:
-    if item.extra.get("bvids"):
-        return list(item.extra["bvids"])
-    # 兼容早期状态文件：从正文里的视频链接认（iframe 的 URL 不含 /video/，不会误match）
-    return re.findall(r"bilibili\.com/video/(BV[A-Za-z0-9]+)", item.content or "")
-
-
 # 已经渲染过的头像段 / 播放器 iframe，重复处理时先摘掉再按当前开关重新加
 _AVATAR_RE = re.compile(r'<p><img src="https://i\d\.hdslb\.com/bfs/face/[^"]*"[^>]*></p>')
 # 四种播放器都要能认出来：player.bilibili.com（desktop）+ blackboard/ 下的
@@ -321,6 +319,11 @@ _AVATAR_RE = re.compile(r'<p><img src="https://i\d\.hdslb\.com/bfs/face/[^"]*"[^
 _PLAYER_RE = re.compile(
     r'<iframe[^>]*\bsrc="[^"]*(?:player\.bilibili\.com|bilibili\.com/blackboard/)[^"]*"'
     r"[^>]*></iframe>"
+)
+# 在 state 里保留原封面，切换回官方播放器或关闭嵌入时可还原卡片。
+_HOSTED_PLAYER_RE = re.compile(
+    r'<iframe data-bili-cover="(?P<cover>[^"]*)" [^>]*></iframe>'
+    r'<p><a href="[^"]*">独立播放</a> · <a href="[^"]*">在 B 站观看</a></p>'
 )
 
 
@@ -331,33 +334,37 @@ def _apply_avatar(item: Item, enabled: bool) -> None:
     item.content = content
 
 
-def _apply_player(item: Item, style: str) -> None:
-    content = _PLAYER_RE.sub("", item.content or "")
-    if style:
-        for bvid in _bvids_of(item):
-            # 正文里那行说明：普通投稿是「投稿视频：」，合集更新是「合集更新：」。
-            # 播放器放在这条视频卡片的**封面后面**（和网页一样：标题/简介/封面，
-            # 再接播放器）；没有封面就放在简介后面，连简介也没有才紧跟标题。
-            pat = re.compile(
-                r'(<p>(?:投稿视频|合集更新)：<a href="https://www\.bilibili\.com/video/'
-                + re.escape(bvid) + r'">.*?</a></p>)'
-                r'(<p>(?!<img\b).*?</p>)?'
-                r'(<p><img\b[^>]*></p>)?',
-                re.S,
+def _apply_player(item: Item, style: str, origin: str = "", key: bytes = b"") -> None:
+    def embed(card: re.Match) -> str:
+        body = card["body"]
+        cover = card["cover"]  # 已在 _content_html 中转义
+        if not style:
+            return body + (f'<p><img src="{cover}"></p>' if cover else "")
+        if style == "self_hosted" and key and re.fullmatch(BV, card["bvid"]):
+            bv = card["bvid"]
+            token = video_token(key, bv, html.unescape(card["title"]), html.unescape(cover or ""))
+            link = f"{bv}?v={token}"
+            return (
+                body + f'<iframe data-bili-cover="{cover or ""}" src="{origin}/embed/{link}" '
+                f'title="{card["title"]}" width="640" height="360" frameborder="0" '
+                'style="display:block;width:100%;height:auto;aspect-ratio:16/9;border:0" '
+                'allow="fullscreen; picture-in-picture" allowfullscreen="true"></iframe>'
+                f'<p><a href="{origin}/watch/{link}">独立播放</a> · '
+                f'<a href="{card["url"]}">在 B 站观看</a></p>'
             )
-            m = pat.search(content)
-            if not m:
-                continue
-            link_p = m.group(1)
-            desc_p = m.group(2) or ""
-            cover_p = m.group(3) or ""
-            insert_at = m.start() + len(link_p) + len(desc_p) + len(cover_p)
-            content = (
-                content[:insert_at]
-                + _player_iframe(bvid, style)
-                + content[insert_at:]
+        if cover:
+            # 阅读器拦截 iframe 或播放器留白时，点封面也能直接去视频页。
+            body += (
+                f'<p><a href="{card["url"]}"><img src="{cover}" alt="在哔哩哔哩观看"'
+                ' loading="lazy" style="display:block;max-width:100%;height:auto"></a></p>'
             )
-    item.content = content
+        return body + _player_iframe(card["bvid"], style, html.unescape(card["title"]))
+
+    content = _HOSTED_PLAYER_RE.sub(
+        lambda m: f'<p><img src="{m["cover"]}"></p>' if m["cover"] else "", item.content or ""
+    )
+    content = _PLAYER_RE.sub("", content)
+    item.content = _VIDEO_CARD_RE.sub(embed, content)
 
 
 def _dynamic_text(o: dict) -> str:
@@ -908,9 +915,15 @@ class BilibiliProvider(Provider):
         # 合集条目也照走一遍：它正文里那些「作者 · 时间」头行不会被 _AVATAR_RE 匹配
         # （那个正则要求 <p> 里只有头像），播放器则会按正文里的视频链接补进转发条目。
         style = _player_style(self.opt("embed_player", "mobile"))
+        origin, key = "", b""
+        if style == "self_hosted":
+            origin = str(self.opt("player_origin", "")).rstrip("/")
+            if not re.fullmatch(r"https://[a-z0-9.-]+\.ts\.net(:[0-9]{1,5})?", origin):
+                raise ValueError("player_origin 需配置 Tailscale Serve 的 HTTPS 地址")
+            key = read_player_key(Path(self.opt("player_key_file", "~/.config/localrss/bili-player.key")))
         for item in items:
             _apply_avatar(item, show_avatar)
-            _apply_player(item, style)
+            _apply_player(item, style, origin, key)
 
         # 正文还带着被接口截断的段落（`_truncated_para` 认得出来）、而且**还在重试
         # 队列里**的一律不发：半截正文进了阅读器就永久留在那儿（阅读器按 guid 收下，

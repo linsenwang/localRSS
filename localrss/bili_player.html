@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>@@title@@ · 2× 播放器</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;--mint:#8df1d2;--line:#303236}
+body{margin:0;background:#111315;color:#f7f8fa;font:15px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}
+a{color:inherit;text-decoration:none}
+a:hover{color:var(--mint)}
+main{max-width:1040px;margin:auto;padding:0 24px 48px}
+header,footer,.brand,.rates,#start,.more a{display:flex;align-items:center}
+header,footer{justify-content:space-between}
+header{padding:22px 0;color:#b6babf;font-size:14px}
+.brand{color:white;font-weight:650;font-size:16px;gap:9px}
+.brand svg{fill:var(--mint)}
+.stage{position:relative;aspect-ratio:16/9;background:#07090b;border-radius:12px;overflow:hidden;isolation:isolate}
+video,#start,.notice{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+button{font:inherit;color:inherit;border:none;cursor:pointer}
+#start{justify-content:center;background:linear-gradient(180deg,#06101888,transparent 32%,#07111633)}
+#start svg{background:var(--mint);fill:#112520;border-radius:50%;padding:16px;width:clamp(48px,10vw,72px);transition:transform .15s}
+#start:hover svg{transform:scale(1.08)}
+.rates{position:absolute;right:12px;top:12px;padding:3px;border-radius:8px;gap:2px;background:#121416db;transition:opacity .12s}
+.rates button{background:none;font-weight:600;font-size:13px;padding:5px 10px;border-radius:5px;font-variant-numeric:tabular-nums}
+.rates button:hover{background:#ffffff26}
+.rates button[aria-pressed=true]{background:var(--mint);color:#112520}
+.stage.idle .rates:not(:has(:focus-visible)){opacity:0;pointer-events:none}
+.notice{display:grid;align-content:center;justify-items:center;gap:12px;text-align:center;background:#07090be6}
+.notice a{color:var(--mint)}
+.notice button{padding:7px 18px;border-radius:6px;background:var(--mint);color:#112520}
+[hidden]{display:none!important}
+h1{font-size:clamp(17px,2.2vw,23px);line-height:1.55;margin:19px 0 10px}
+footer{color:#a8adb5;font-size:13px;gap:10px}
+footer a{white-space:nowrap}
+.more:not(:empty){margin-top:32px}
+.more a{padding:14px 0;gap:18px;border-top:1px solid var(--line)}
+.more span{font:13px ui-monospace,monospace;color:#90969d}
+.more a[aria-current=true],.more a[aria-current=true] span{color:var(--mint)}
+.embed main{padding:0;max-width:none}
+.embed .stage{width:100vw;height:100vh;border-radius:0}
+.embed main>:not(.stage){display:none}
+@media(max-width:540px){
+ main{padding:0 12px 28px}
+ .rates{right:6px;top:6px}
+ .rates button{padding:4px 7px}
+ footer span{font-size:12px}
+}
+</style>
+<body class="@@mode@@">
+<main>
+<header><div class="brand"><svg width="26" height="22" viewBox="0 0 26 22" aria-hidden="true"><path d="M1 2v18l12-9zm12 0v18l12-9z"/></svg>2× 播放器</div><a href="https://www.bilibili.com/video/@@bvid@@" target="_blank" rel="noopener">在 B 站观看 ↗</a></header>
+<section class="stage" aria-label="播放器">
+  <video playsinline preload="none" poster="@@cover@@" aria-label="@@title@@"></video>
+  <button id="start" aria-label="播放"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M9 4v24l20-12z"/></svg></button>
+  <div class="rates" role="group" aria-label="播放速度"></div>
+  <div class="notice" role="status" hidden><span></span><button id="retry">重新播放</button><a href="https://www.bilibili.com/video/@@bvid@@" target="_blank" rel="noopener">在 B 站观看 ↗</a></div>
+</section>
+<h1>@@title@@</h1>
+<footer><span>空格 暂停 / 播放　← → 快退 / 快进 5 秒</span></footer>
+<nav class="more">@@links@@</nav>
+</main>
+<script>
+const video = document.querySelector('video')
+const stage = document.querySelector('.stage')
+const start = document.querySelector('#start')
+const rates = document.querySelector('.rates')
+const notice = document.querySelector('.notice')
+let speed = 2
+let hideTimer
+function showRates() {
+  stage.classList.remove('idle')
+  clearTimeout(hideTimer)
+  if (!video.paused) hideTimer = setTimeout(() => stage.classList.add('idle'), 900)
+}
+function indicate(rate) {
+  for (const b of rates.children) b.setAttribute('aria-pressed', String(Number(b.value) === rate))
+}
+function setSpeed(rate) {
+  speed = rate
+  video.defaultPlaybackRate = rate
+  video.playbackRate = rate
+  indicate(rate)
+}
+for (const rate of [1, 1.25, 1.5, 2, 2.5, 3]) {
+  const button = document.createElement('button')
+  button.value = rate
+  button.textContent = rate + '×'
+  button.onclick = () => {
+    setSpeed(rate)
+    showRates()
+  }
+  rates.append(button)
+}
+indicate(speed)
+// 只预热用户停留查看的视频。手机在点击前不请求视频字节。
+let warmTimer
+let visible = false
+const observer = window.IntersectionObserver && new IntersectionObserver(([entry]) => {
+  visible = entry.isIntersecting
+  scheduleWarmup()
+})
+function stopWarmup() {
+  clearTimeout(warmTimer)
+  observer?.disconnect()
+  document.removeEventListener('visibilitychange', scheduleWarmup)
+}
+function scheduleWarmup() {
+  clearTimeout(warmTimer)
+  if (!visible || document.hidden || navigator.connection?.saveData) return
+  warmTimer = setTimeout(() => {
+    stopWarmup()
+    fetch('/preload/@@bvid@@@@query@@', {
+      headers: {'X-Player-Preload': '1'}, cache: 'no-store', credentials: 'omit'
+    }).catch(() => {}) // 预热失败不影响点击播放
+  }, 350)
+}
+if (observer) {
+  observer.observe(stage)
+  document.addEventListener('visibilitychange', scheduleWarmup)
+}
+function failed() {
+  notice.hidden = false
+  notice.querySelector('span').textContent = ({
+    2: '视频传输中断',
+    3: '无法解码这段视频',
+    4: '未能加载可播放的视频'
+  })[video.error?.code] || '播放失败，请重试'
+  start.hidden = true
+  rates.hidden = true
+}
+function toggle() {
+  if (!video.paused) return video.pause()
+  if (!video.hasAttribute('src')) {
+    stopWarmup()
+    video.src = '/stream/@@bvid@@@@query@@'
+    setSpeed(speed)
+    start.hidden = true
+    video.controls = true
+  }
+  video.play().catch(e => { if (e.name !== 'AbortError') failed() })
+}
+start.onclick = toggle
+document.querySelector('#retry').onclick = () => {
+  const position = video.currentTime
+  notice.hidden = true
+  rates.hidden = false
+  video.load()
+  if (position > 0) video.currentTime = position
+  toggle()
+}
+video.addEventListener('loadedmetadata', () => setSpeed(speed))
+video.addEventListener('ratechange', () => indicate(video.playbackRate))
+video.addEventListener('error', failed)
+video.addEventListener('playing', showRates)
+video.addEventListener('pause', showRates)
+stage.addEventListener('pointermove', showRates)
+stage.addEventListener('touchstart', showRates, {passive:true})
+document.addEventListener('keydown', e => {
+  if (e.altKey || e.ctrlKey || e.metaKey || e.target.closest('a, button, video')) return
+  if (e.code === 'Space') {
+    e.preventDefault()
+    toggle()
+  } else if (video.readyState && ['ArrowLeft','ArrowRight'].includes(e.code)) {
+    e.preventDefault()
+    video.currentTime = Math.max(0, Math.min(video.duration, video.currentTime + (e.code === 'ArrowLeft' ? -5 : 5)))
+  }
+})
+</script>
+</body>
+</html>

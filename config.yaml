@@ -107,7 +107,7 @@ feeds:
     description: t.bilibili.com 关注动态
     site_url: https://t.bilibili.com/
     enabled: true
-    history: 150         # 纯文本 + 封面，每条约 1.6 KB；满 150 条约 240 KB
+    history: 150
     options:
       mode: feed       # feed = 关注动态；space = 指定 UP 主
       # 北京时间每天首次定时刷新备份观看记录，失败下轮再试。仅写入
@@ -136,15 +136,18 @@ feeds:
       # README 的「bilibili · 全文」）：扣着等不来全文，只会让它永远不出现在 feed 里。
       # 在每条正文开头放 UP 主头像（RSS 没有「每条一个图标」的字段，只能这样带出来）
       show_avatar: false
-      # 视频动态内嵌 B 站播放器（<iframe>）。实测能用的排前面：
+      # 视频动态内嵌播放器（<iframe>）
+      #   self_hosted PowerLinux 私网播放器，默认 2×，保留独立播放和原站链接
       #   mobile      移动版 html5mobileplayer —— 喂渐进式 mp4，iOS 能播；
       #               但在 <video> 上写死了 playsinline，iOS 拿不到原生全屏
-      #   html5player blackboard/html5player（当前）—— 不带 playsinline，
+      #   html5player blackboard/html5player —— 不带 playsinline，
       #               加载快，双击可进 iOS 原生全屏且不黑屏
       #   desktop     官方外链 player.bilibili.com —— MSE，实测手机上出不来
       #   newplayer   blackboard/player —— 卡在「播放器初始化」，出不来
       #   false       关闭，只留标题链接 + 封面图
-      embed_player: html5player
+      embed_player: self_hosted
+      player_origin: https://powerlinux.taild6a905.ts.net:9443
+      player_key_file: ~/.config/localrss/bili-player.key
 
   # ---- 知乎个人动态 ----
   #
