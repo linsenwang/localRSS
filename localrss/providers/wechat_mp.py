@@ -23,6 +23,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from html.parser import HTMLParser
 from pathlib import Path
@@ -322,10 +323,12 @@ class WechatMpProvider(Provider):
 
     def setup(self, bridge: Bridge | None) -> None:
         self.helper_busy = False
-        self._refresh_db()
-        self._trigger_helper()
-        if not self.helper_busy:
-            self._scan_memory()
+        # 扫描只写独立的 JSON 缓存，和数据库刷新互不依赖。两者结束后再读库、去重。
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="wechat") as pool:
+            scan = pool.submit(self._scan_memory)
+            self._refresh_db()
+            self._trigger_helper()
+            scan.result()
 
     def _trigger_helper(self) -> None:
         """让 launchd 里的专用 helper 现在就解密，并等它跑完再读库。

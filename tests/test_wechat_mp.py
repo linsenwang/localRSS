@@ -4,6 +4,7 @@ import hashlib
 import json
 import sqlite3
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -221,6 +222,32 @@ class WechatTests(unittest.TestCase):
         self.assertTrue(new.extra["via_memory"])
         self.assertFalse(next(i for i in items if i.title == "库里已有的").extra["via_memory"])
         self.download.assert_not_called()
+
+    def test_scan_overlaps_database_refresh_and_is_used_this_round(self):
+        self.provider.options.update(memory_feed=True, memory_scan=True,
+                                     subscription_albums=False, fulltext=False)
+        ready = threading.Barrier(2, timeout=3)
+
+        def scan():
+            ready.wait()
+            (self.root / "wechat.memory.json").write_text(json.dumps({"items": [
+                {"title": "补到的文章", "url": article("AAA==", 7), "datetime": self.now},
+            ]}))
+
+        with (patch.object(self.provider, "_scan_memory", side_effect=scan),
+              patch.object(self.provider, "_trigger_helper", side_effect=ready.wait)):
+            self.provider.setup(None)
+        self.assertEqual([i.title for i in self.refresh()], ["补到的文章"])
+
+    def test_busy_helper_still_prevents_reading_database(self):
+        def busy():
+            self.provider.helper_busy = True
+
+        with (patch.object(self.provider, "_trigger_helper", side_effect=busy),
+              patch.object(self.provider, "_accounts") as accounts):
+            self.provider.setup(None)
+            self.assertEqual(self.provider.fetch(None, set()), [])
+            accounts.assert_not_called()
 
     def test_memory_scan_honors_window_and_cache_interval(self):
         self.provider.options.update(memory_feed=True, memory_scan=True, days=21)
