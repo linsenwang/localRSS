@@ -1,0 +1,12 @@
+[Unit]
+Description=RSS incident feed for FreshRSS
+After=network-online.target
+[Service]
+WorkingDirectory=%h/local_rss_watch
+ExecStart=/usr/bin/python3 -Bu serve.py -b 100.90.85.93 -p 8668 -d output
+Restart=always
+RestartSec=15
+NoNewPrivileges=true
+UMask=0077
+[Install]
+WantedBy=default.target

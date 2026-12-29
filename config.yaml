@@ -3,7 +3,9 @@
 # 每个 feeds 条目 = 一个 RSS 输出文件。
 # type 对应 localrss/providers/ 下已注册的 provider（见 `python3 rss.py --list-types`）。
 #
-# 定时刷新由 deploy/com.localrss.refresh.plist 控制，修改后运行 ./main.sh restart。
+# rmsh 每小时第 06、21、36、51 分检查到期源。Mac 晚一分钟同步，并在本机抓微信。
+# 手动 rss 忽略计划。./main.sh schedule 查看各源今天的计划。
+adaptive_schedule: true
 
 bridge:
   # Kimi WebBridge daemon 地址，一般不用改
@@ -106,6 +108,7 @@ exclude_keywords:
 feeds:
   # ---- B 站动态（关注动态，对应 https://t.bilibili.com/）----
   - id: bilibili-follow
+    mirror_ssh: rmsh
     type: bilibili
     title: bilibili
     description: t.bilibili.com 关注动态
@@ -187,6 +190,7 @@ feeds:
   # 拿它当源图标；以前没有这个元素，阅读器去抓知乎首页的图标抓不到，头像位置就空着。
   # 头像接口取不到时不写，阅读器照旧退回站点 favicon。
   - id: zhihu-kvxjr369f
+    mirror_ssh: rmsh
     type: zhihu
     title: kvxjr369f
     description: 知乎个人主页动态
@@ -201,6 +205,7 @@ feeds:
       token: kvxjr369f
 
   - id: zhihu-nell
+    mirror_ssh: rmsh
     type: zhihu
     title: nell
     description: 知乎个人主页动态
@@ -211,6 +216,7 @@ feeds:
       token: nell
 
   - id: zhihu-GalAster
+    mirror_ssh: rmsh
     type: zhihu
     title: GalAster
     description: 知乎个人主页动态
@@ -221,6 +227,7 @@ feeds:
       token: GalAster
 
   - id: zhihu-yuhang-liu
+    mirror_ssh: rmsh
     type: zhihu
     title: yuhang-liu
     description: 知乎个人主页动态
@@ -252,6 +259,7 @@ feeds:
   #                         3 条旧通知时直接用短页，否则从完整首页重抓。0 关闭。
   #                         每 2 小时复查一次完整首页，补上靠后通知的修改。
   - id: zhihu-notifications
+    mirror_ssh: rmsh
     type: zhihu
     title: 知乎通知
     description: www.zhihu.com/notifications 通知中心
@@ -280,6 +288,7 @@ feeds:
   #   list_retries: 2       接口偶发失败时的短重试次数
   #   list_retry_delay_s: 15  每次重试之间的间隔秒数
   - id: bilibili-notifications
+    mirror_ssh: rmsh
     type: bilibili_notify
     title: B站通知
     description: message.bilibili.com 消息中心（收到的赞 / 回复 / @）
@@ -314,6 +323,7 @@ feeds:
     enabled: true
     history: 300         # 一周通常几十条；留点余量，多出来的按时间裁
     options:
+      archive_backup_ssh: rmsh  # 只备份公众号文章归档，采集和登录数据留在本机
       db_dir: /Users/yangqian/Downloads/unified_export/wechat_decrypted
       days: 7
       fulltext: true
@@ -353,6 +363,7 @@ feeds:
   #                            ISRG Root YR 时会退回不校验并打一行警告。装了
   #                            根证书后写 true；也可以用 ca_file 指定 PEM。
   - id: latepost
+    mirror_ssh: rmsh
     type: latepost
     title: 晚点LatePost
     description: 晚点LatePost 最新报道
@@ -392,6 +403,7 @@ feeds:
   # 推广、以及标题/正文里带「追觅」「云鲸」的条目不再进合集。被丢掉的原因会写到
   # logs/ithome.dropped.log。
   - id: ithome
+    mirror_ssh: rmsh
     type: ithome
     title: IT之家
     description: IT之家
@@ -428,6 +440,7 @@ feeds:
   #   crowdfunding: true  同一个 feed 里再抓小米众筹：众筹好物（开售）+ 众筹新品（预约）
   #   timeout: 15       单次 HTTP 超时（秒）
   - id: xiaomi-new
+    mirror_ssh: rmsh
     type: xiaomi_shop
     title: 小米商城
     description: 小米商城上新日历

@@ -4,7 +4,7 @@
 
 ## 先试一个源
 
-建议用 Python 3.11 或更高版本，运行环境为 macOS 或 Linux。抓取程序的 Python 依赖只有 PyYAML，订阅服务和 Hub 只用标准库。以下命令从项目根目录运行。
+建议用 Python 3.11 或更高版本，运行环境为 macOS 或 Linux。基础抓取需要 PyYAML，Linux 上使用独立 Chrome 会话还需要 Playwright。订阅服务和 Hub 只用标准库。以下命令从项目根目录运行。
 
 ~~~sh
 python3 -m venv .venv
@@ -26,6 +26,7 @@ RSS_OUTPUT_DIR="$PWD/.example-rss/output" PORT=18666 ./serve.sh
 | --- | --- |
 | `./main.sh check [<id>]` | 离线检查配置和源的必填项，不打开网站、不创建数据目录 |
 | `./main.sh list`、`python3 rss.py --list-types` | 分别列出已配置的源、已实现的类型 |
+| `./main.sh schedule [<id>]` | 预览各源今天的抓取时刻和运行位置 |
 | `./main.sh status` | 查看调度、常驻服务和订阅文件概况 |
 | `./main.sh status --json [<id>]` | 只读本地文件，输出条数、GUID 异常、归档大小、待补写标记和 WebSub 状态 |
 | `./main.sh [<id> ...]` | 增量刷新，省略 ID 时处理全部启用源 |
@@ -42,7 +43,7 @@ RSS_OUTPUT_DIR="$PWD/.example-rss/output" PORT=18666 ./serve.sh
 
 - 每个 `feeds` 条目至少填写 `id` 和 `type`。ID 同时用作状态和归档文件名，`hub` 留给本地 Hub。用 `file` 自定义订阅相对路径。ID 和路径要避开大小写、Unicode 组合形式相同的名称。
 - `ithome`、`xiaomi_shop`、`latepost` 可直接访问。IT之家默认每 20 条合成一个合集，`options.digest_size: 0` 改为逐条输出。晚点的 `options.tls_verify: auto` 仅在缺本地签发证书且没有指定 CA 时允许降级重试，严格校验请用 `true` 或配置 `ca_file`。
-- `zhihu`、`bilibili` 和 `bilibili_notify` 使用已有的 WebBridge 浏览器会话，依赖相应站点的登录状态。`wechat_mp` 使用已有的本地数据库配置。离线检查不会验证登录、接口可用性或实际访问权限。
+- `zhihu`、`bilibili` 和 `bilibili_notify` 可使用 WebBridge 会话或通过 `bridge.chrome_profiles` 使用 Playwright 驱动的 Chrome，依赖相应站点的登录状态。`wechat_mp` 使用已有的本地数据库配置。离线检查不会验证登录、接口可用性或实际访问权限。
 - `concurrency` 限制并行抓取组数。浏览器源按站点分组，同组串行。直连和本地源可以先执行。若 IT之家使用 `options.dedupe_feed` 依赖另一个同时刷新的源，生成合集前会等待对方完成。只刷新 IT之家时使用磁盘上已有的文件。
 - `output.history` 默认 300，单源可覆盖。`exclude_keywords` 在全局和源级都可设置，每次重新筛选窗口内的内容。`output.dropped_log` 开启时会在日志目录写入最近一轮的过滤清单。
 - `./serve.sh` 默认读取 `output/` 并监听 `127.0.0.1:8666`。可用 `RSS_OUTPUT_DIR`、`HOST` 和 `PORT` 覆盖。修改生成目录时要同步修改服务的读取目录，`output.base_url` 则填阅读器实际使用的订阅根地址。
@@ -87,9 +88,17 @@ RSS 输出的 GUID 为空或重复时，该源会保留上一次成功发布的�
 
 B 站观看历史仅在配置启用且由定时刷新触发时备份，写入 `archive/bilibili-history/`，不进入订阅页。中途退出后下次备份会先完成上次未提交的文件。[播放器部署和更新](deploy/bili-player.md) 独立于 RSS 抓取。
 
+## 自动调度和远端运行
+
+启用 `adaptive_schedule` 后，每个源根据最近 42 天的活跃时段单独排程。近 14 天权重较高，工作日和周末分开加权。同一刻度一天只计一次，减少突发刷屏的影响。发布时间向后留出至少 5 分钟再对齐到下一刻度，例如 12:00 的定时稿会计入 12:06。小米和晚点的时间精度不足，按首次发现时段学习。偏移用于学习计划，手动刷新仍可立即抓取。
+
+历史不足 7 天时每半小时检查一次。之后按预计等待时间和请求次数选择时刻，通常间隔 15 至 60 分钟，通知源最长 30 分钟。待重试任务可提前执行。调度记录保存在 `state/.schedule/`。
+
+当前由 rmsh 抓取十个非微信源，Mac 抓微信并保留远端镜像，alsh 运行 FreshRSS 和独立告警。维护步骤见[远端抓取、归档和告警](deploy/remote-rss.md)。
+
 ## macOS 定时运行和更新
 
-首次部署需要已安装 PM2、可被启动环境找到的 Python 和依赖。`./main.sh start` 会安装 launchd 配置并启动三个 PM2 任务，可能立即抓取。之后每小时第 02、32 分钟触发一次，唤醒后短时间内的重复调度会跳过。`./main.sh stop` 会停用调度和这些服务。
+首次部署需要已安装 PM2、可被启动环境找到的 Python 和依赖。`./main.sh start` 会安装 launchd 配置并启动三个 PM2 任务，可能立即抓取。之后每小时第 07、22、37、52 分钟检查一次，唤醒后短时间内的重复调度会跳过。`./main.sh stop` 会停用调度和这些服务。
 
 - 只更新抓取代码时，下轮任务会读取新代码。
 - 已运行的常驻进程需要单独加载新代码。空闲时执行 `pm2 restart local-rss-http` 和 `pm2 restart local-rss-hub`。Hub 重启会中断正在处理的回调。

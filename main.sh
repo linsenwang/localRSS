@@ -6,6 +6,7 @@
 #   ./main.sh zhihu-kvxjr369f    只跑指定源（缺省跑 config.yaml 里全部启用的源）
 #   ./main.sh force bilibili-follow   两者组合
 #   ./main.sh check [源]        离线检查配置、地址与源的必填项
+#   ./main.sh schedule [源]    离线查看今天各源的自动抓取时刻
 #   ./main.sh list               列出配置里的源（包括已关闭的）
 #   ./main.sh clean              关掉 session 里遗留的浏览器标签页
 #                                （daemon 没登记上的孤儿标签它够不着，只能手动在浏览器里关）
@@ -181,7 +182,7 @@ for arg in "$@"; do
   case "$arg" in
     --) break ;;
     --clean) LOCAL_RSS_TAKEOVER=0 exec "$SCRIPT_DIR/run.sh" "$@" ;;
-    --check|--list|--list-types|--status|--archive-dump|--archive-dump=*|--archive-stats|--ping)
+    --check|--schedule|--list|--list-types|--status|--archive-dump|--archive-dump=*|--archive-stats|--ping)
       exec "$PYTHON" "$SCRIPT_DIR/rss.py" "$@" ;;
     -h|--help)
       [ "$arg" = "${1:-}" ] && { usage; exit 0; }
@@ -190,6 +191,7 @@ for arg in "$@"; do
 done
 
 case "${1:-}" in
+  schedule)   shift; exec "$PYTHON" "$SCRIPT_DIR/rss.py" --schedule "$@" ;;
   check)      shift; exec "$PYTHON" "$SCRIPT_DIR/rss.py" --check "$@" ;;
   list)       shift; exec "$PYTHON" "$SCRIPT_DIR/rss.py" --list "$@" ;;
   "" )        manual_refresh ;;

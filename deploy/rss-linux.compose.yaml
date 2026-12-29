@@ -1,0 +1,25 @@
+# 在 ~/local_rss 中安装为 compose.yaml。只绑定本机 Tailscale IPv4。
+x-service: &service
+  image: python:3-alpine
+  restart: unless-stopped
+  user: "1000:1000"
+  network_mode: host
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  working_dir: /app
+  logging:
+    options: {max-size: 5m, max-file: "3"}
+services:
+  feeds:
+    <<: *service
+    volumes:
+      - ./localrss:/app/localrss:ro
+      - ./output:/app/output:ro
+    command: ["python", "-Bu", "-m", "localrss.serve", "--bind", "${TAILNET_IP:?}", "--port", "8666"]
+  hub:
+    <<: *service
+    volumes:
+      - ./localrss:/app/localrss:ro
+      - ./hub:/app/hub
+    command: ["python", "-Bu", "-m", "localrss.hub", "--bind", "${TAILNET_IP:?}", "--port", "8667", "--state", "/app/hub/hub.json"]

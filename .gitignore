@@ -6,6 +6,9 @@ output/**/*.tmp
 state/*.json
 state/*.tmp
 state/.pending/
+state/.schedule/
+state/.mirror/
+state/chrome/
 state/.locks/
 logs/*.log
 logs/*.sample.txt

@@ -1,0 +1,10 @@
+[Unit]
+Description=Check RSS producer and WebSub
+After=localrss-alert-feed.service
+Wants=localrss-alert-feed.service
+[Service]
+Type=oneshot
+WorkingDirectory=%h/local_rss_watch
+ExecStart=/usr/bin/python3 -Bu watch.py
+TimeoutStartSec=100
+UMask=0077

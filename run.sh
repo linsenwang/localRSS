@@ -35,7 +35,7 @@ LOCK_FILE="$LOCK_DIR/refresh.lock"
 LEGACY_LOCK="${TMPDIR:-/tmp}/local-rss-run.lock"
 TAKEOVER="${LOCAL_RSS_TAKEOVER:-0}"
 # 维护命令不参与接管。下文核对已有进程时也使用这份列表。
-maintenance_flag='(^|[[:space:]])(-h|--(help|check|status|list|list-types|archive-stats|archive-dump|ping|clean|json|grep|limit))([[:space:]]|=|$)'
+maintenance_flag='(^|[[:space:]])(-h|--(help|check|status|schedule|list|list-types|archive-stats|archive-dump|ping|clean|json|grep|limit))([[:space:]]|=|$)'
 maintenance=""
 for arg in "$@"; do
   [ "$arg" != -- ] || break
@@ -47,7 +47,7 @@ for arg in "$@"; do
   fi
 done
 scheduled=0
-if [ -n "${pm_id:-}" ] && [ "$TAKEOVER" != 1 ] && [ "$#" -eq 0 ]; then
+if { [ -n "${pm_id:-}" ] || [ "${LOCAL_RSS_CRON:-0}" = 1 ]; } && [ "$TAKEOVER" != 1 ] && [ "$#" -eq 0 ]; then
   scheduled=1
 fi
 

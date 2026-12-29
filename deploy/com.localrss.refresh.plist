@@ -35,11 +35,13 @@ with socket.socket(socket.AF_UNIX) as sock:
             esac
         ]]></string>
     </array>
-    <!-- 避开整点和半点发稿，给平台留两分钟更新列表。加载时不额外抓取。 -->
+    <!-- 在服务器的抓取触发后留一分钟同步。加载时不额外抓取。 -->
     <key>StartCalendarInterval</key>
     <array>
-        <dict><key>Minute</key><integer>2</integer></dict>
-        <dict><key>Minute</key><integer>32</integer></dict>
+        <dict><key>Minute</key><integer>7</integer></dict>
+        <dict><key>Minute</key><integer>22</integer></dict>
+        <dict><key>Minute</key><integer>37</integer></dict>
+        <dict><key>Minute</key><integer>52</integer></dict>
     </array>
     <key>ProcessType</key>
     <string>Background</string>

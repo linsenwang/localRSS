@@ -18,7 +18,9 @@ ROOT = Path(__file__).resolve().parents[1]
 class ScheduleTests(unittest.TestCase):
     def test_calendar_only(self):
         job = plistlib.loads((ROOT / "deploy/com.localrss.refresh.plist").read_bytes())
-        self.assertEqual(job["StartCalendarInterval"], [{"Minute": 2}, {"Minute": 32}])
+        from localrss.schedule import OFFSET, STEP
+        self.assertEqual(job["StartCalendarInterval"],
+                         [{"Minute": m} for m in range(OFFSET // 60 + 1, 60, STEP // 60)])
         for key in ("RunAtLoad", "KeepAlive", "StartInterval"):
             self.assertFalse(job.get(key))
         subprocess.run(["/bin/bash", "-n", "-c", job["ProgramArguments"][2]], check=True)

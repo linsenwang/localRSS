@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import unicodedata
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -29,6 +30,8 @@ class FeedConfig:
     options: dict = field(default_factory=dict)
     #: 该源额外的关键词过滤，叠加在顶层 exclude_keywords 之上（只对本源生效）
     exclude_keywords: list[str] = field(default_factory=list)
+
+    mirror_ssh: str = ""
 
     @property
     def filename(self) -> str:
@@ -67,6 +70,8 @@ class Config:
     concurrency: int
     feeds: list[FeedConfig]
     refresh_nnw: bool = False
+    adaptive_schedule: bool = False
+    chrome_profiles: bool = False
 
     @cached_property
     def feed_paths(self) -> dict[str, Path]:
@@ -199,7 +204,8 @@ def _validate_locations(cfg: Config) -> None:
     lock_dir = Path(os.environ.get("LOCAL_RSS_LOCK_DIR") or
                     Path(__file__).resolve().parents[1] / "state/.locks").resolve()
     files: set[str] = set()
-    directories = {output, state, archive, logs, lock_dir, state / ".locks", state / ".pending"}
+    directories = {output, state, archive, logs, lock_dir, state / ".locks", state / ".pending",
+                   state / ".schedule"}
     for fixed in (cfg.path, state / "hub.json", lock_dir / "refresh.lock", lock_dir / "refresh.lock.gate"):
         _unique(str(fixed), files, "配置文件、Hub 状态或刷新锁")
     for f in cfg.feeds:
@@ -208,6 +214,7 @@ def _validate_locations(cfg: Config) -> None:
             raise ValueError(f"[{f.id}] file 超出输出目录")
         directories.update(target.parents)
         for path in (target, state / f"{f.id}.json", state / ".locks" / f"{f.id}.json",
+                     state / ".schedule" / f"{f.id}.json",
                      state / ".pending" / f"{f.id}.websub",
                      state / ".pending" / f"{f.id}.archive.json",
                      archive / f"{f.id}.jsonl", archive / f"{f.id}.jsonl.rotating",
@@ -260,9 +267,13 @@ def load_config(path: str | Path) -> Config:
             _relative_name(filename, f"{name}.file", allow_dirs=True)
         history = entry.get("history")
         archive = entry.get("archive")
+        mirror = entry.get("mirror_ssh", "")
+        if not isinstance(mirror, str) or (mirror and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", mirror)):
+            raise ValueError(f"{name}.mirror_ssh 必须是 SSH 主机别名")
         feeds.append(
             FeedConfig(
                 id=feed_id,
+                mirror_ssh=mirror,
                 type=type_name.strip(),
                 title=str(entry.get("title") or feed_id),
                 description=str(entry.get("description") or ""),
@@ -300,6 +311,8 @@ def load_config(path: str | Path) -> Config:
         refresh_nnw=_boolean(output_cfg.get("refresh_nnw", False), "output.refresh_nnw"),
         concurrency=_number(raw.get("concurrency", 1), "concurrency"),
         exclude_keywords=_keywords(raw.get("exclude_keywords"), "exclude_keywords"),
+        chrome_profiles=_boolean(bridge_cfg.get("chrome_profiles", False), "bridge.chrome_profiles"),
+        adaptive_schedule=_boolean(raw.get("adaptive_schedule", False), "adaptive_schedule"),
         feeds=feeds,
     )
     try:

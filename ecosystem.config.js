@@ -1,4 +1,4 @@
-// launchd 在每小时 :02 和 :32 启动一次 local-rss。PM2 负责执行、日志和两个常驻服务。
+// launchd 每刻钟触发 local-rss 检查到期源。PM2 负责执行、日志和两个常驻服务。
 // ./main.sh start                安装定时任务并启动服务
 // ./main.sh status               查看定时任务和 PM2 状态
 // ./main.sh                      手动刷新

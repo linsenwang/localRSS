@@ -8,6 +8,7 @@ import json
 import os
 import re
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -23,6 +24,7 @@ from . import feed as feed_mod
 from . import notify
 from . import providers
 from . import reader
+from . import schedule
 from . import websub
 from .archive import Archive, human_size
 from .atomic import atomic_write_text
@@ -111,7 +113,8 @@ def _feed_url(cfg: Config, feed_cfg) -> str:
 
 def _needs_browser(feed_cfg, types: dict) -> bool:
     """未知类型会在创建 provider 时单独报错，无需提前启动浏览器。"""
-    return feed_cfg.type in types and getattr(types[feed_cfg.type], "needs_browser", True)
+    return (not feed_cfg.mirror_ssh and feed_cfg.type in types
+            and getattr(types[feed_cfg.type], "needs_browser", True))
 
 
 def _group_key(feed_cfg, types: dict) -> str:
@@ -122,6 +125,8 @@ def _group_key(feed_cfg, types: dict) -> str:
     之间才并发 —— evaluate/navigate 作用于 session 的当前标签页，同站两个源
     同时跑会互相把页面切走。读本地/直连的源各自一组，互不影响。
     """
+    if feed_cfg.mirror_ssh:
+        return "mirror:" + feed_cfg.mirror_ssh
     if _needs_browser(feed_cfg, types):
         shared = getattr(types.get(feed_cfg.type), "browser_group", "")
         host = urlsplit(feed_cfg.site_url or "").netloc.lower()
@@ -158,7 +163,7 @@ def _group_plan(groups: dict[str, list]) -> tuple[list[str], dict[str, str]]:
     dependencies = {}
     for key, feeds in groups.items():
         for f in feeds:
-            if f.type == "ithome":
+            if f.type == "ithome" and not f.mirror_ssh:
                 target = str(f.options.get("dedupe_feed") or "").strip()
                 try:
                     days = float(f.options.get("dedupe_days", 30))
@@ -397,6 +402,7 @@ def _run_feed(feed_cfg, cfg: Config, bridge: Bridge | None, force: bool = False,
     before_ids = {i.id for i in before}
     known = set() if force else before_ids
 
+    started = int(time.time())
     items = provider.fetch(bridge, known)
     # --force 只绕过抓取时的增量检查。后处理仍需区分已发布的通知和新通知。
     provider.previous_items = before
@@ -498,6 +504,15 @@ def _run_feed(feed_cfg, cfg: Config, bridge: Bridge | None, force: bool = False,
         if not changed:
             # 过滤、补全文进度和待发布记录只影响 state。
             commit(replacing=False)
+
+        if cfg.adaptive_schedule:
+            # 只有成功提交的抓取才推进时间。按原始新增记录学习，排除本地合成的合集。
+            retry = bool(provider.held_ids) or any(
+                i.pending_scans or i.extra.get("rss_unreported")
+                or (i.extra.get("edit_retry") and not i.extra.get("digest_member"))
+                for i in merged
+            )
+            schedule.record(cfg, feed_cfg, started, (i for i in items if i.id not in before_ids), retry)
 
         # 过滤清单：丢了哪些、为什么丢，写一份到 logs/<id>.dropped.log（覆盖写）。
         # 这份文件只为人看，跟 RSS/state 无关，失败也不该让整轮算失败。
@@ -637,6 +652,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("-c", "--config", default=DEFAULT_CONFIG, help="配置文件路径")
     parser.add_argument("feeds", nargs="*", help="只处理这些源 id（默认全部）")
     parser.add_argument("--list", action="store_true", help="列出配置里的源")
+    parser.add_argument("--schedule", action="store_true", help="离线查看今天各源的自动抓取时刻")
     parser.add_argument("--status", action="store_true", help="只读查看输出、状态、归档大小和 WebSub 确认情况")
     parser.add_argument("--check", action="store_true", help="离线检查配置、地址和源必填项，不抓取")
     parser.add_argument("--list-types", action="store_true", help="列出已支持的源类型")
@@ -686,7 +702,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     args = parser.parse_intermixed_args(argv)
     dump = args.archive_dump is not None
-    actions = (args.list, args.list_types, args.status, args.check, args.clean,
+    actions = (args.list, args.list_types, args.schedule, args.status, args.check, args.clean,
                args.ping, args.archive_stats, dump)
     if sum(actions) > 1:
         raise ValueError("一次只能执行一个查询或维护命令")
@@ -766,15 +782,22 @@ def cmd_clean(cfg: Config, stop: threading.Event) -> int:
 
 def cmd_ping(cfg: Config, feeds: list[FeedConfig]) -> int:
     """手动通知 Hub，不执行抓取或启动浏览器。"""
-    if not any(f.hub_url or cfg.hub_url for f in feeds):
+    if not any(f.mirror_ssh or f.hub_url or cfg.hub_url for f in feeds):
         print(
             "没有配置 hub（config.yaml 的 output.hub_url），无从通知。",
             file=sys.stderr,
         )
         return 2
     failed = 0
+    for host in sorted({f.mirror_ssh for f in feeds if f.mirror_ssh}):
+        from .mirror import request
+        try:
+            request(host, [f for f in feeds if f.mirror_ssh == host], ping=True)
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"[{host}] 远端 Hub 通知失败：{exc}", file=sys.stderr)
+            failed += 1
     for feed_cfg in feeds:
-        if not (feed_cfg.hub_url or cfg.hub_url):
+        if feed_cfg.mirror_ssh or not (feed_cfg.hub_url or cfg.hub_url):
             continue
         output_path = cfg.output_dir / feed_cfg.filename
         if not output_path.is_file():
@@ -793,6 +816,9 @@ def cmd_ping(cfg: Config, feeds: list[FeedConfig]) -> int:
 def _run_group(group: list[FeedConfig], cfg: Config, bridge: Bridge | None, stop: threading.Event,
                force: bool, dependency: Future | None) -> list[tuple]:
     """按组串行抓；返回 [(feed, result, error)]，不抛给线程池。"""
+    if group[0].mirror_ssh:
+        from .mirror import sync
+        return sync(group, cfg, stop, force, _feed_url)
     out: list[tuple] = []
     pending = []
     for feed_cfg in group:
@@ -841,6 +867,8 @@ def _run_group(group: list[FeedConfig], cfg: Config, bridge: Bridge | None, stop
 
 def _report_source(feed_cfg: FeedConfig, r: dict) -> None:
     extras = [f"共 {r['total']} 条"]
+    if feed_cfg.mirror_ssh:
+        extras.append(f"同步自 {feed_cfg.mirror_ssh}")
     if r["added"] != r["new_visible"]:
         extras.append(f"抓到 {r['added']} 条新记录")
     if r["dropped"]:
@@ -880,6 +908,11 @@ def _refresh(cfg: Config, feeds: list[FeedConfig], stop: threading.Event, refres
     bridges: dict[str, Bridge] = {}
 
     def prepare_bridges() -> None:
+        if cfg.chrome_profiles:
+            from .chrome import ChromeBridge
+            for key in browser_groups:
+                bridges[key] = ChromeBridge(cfg.state_dir / "chrome", key, stop.is_set)
+            return
         probe = Bridge(
             url=cfg.bridge_url, session=cfg.session, browser=cfg.browser,
             stop=stop.is_set,
@@ -892,7 +925,7 @@ def _refresh(cfg: Config, feeds: list[FeedConfig], stop: threading.Event, refres
                 browser=cfg.browser, stop=stop.is_set,
             )
 
-    close_tabs = cfg.close_session and not keep_tabs
+    close_tabs = cfg.chrome_profiles or (cfg.close_session and not keep_tabs)
     failed = 0
     interrupted = False
     #: 本轮有新内容的源，抓完汇总成一条 macOS 通知（见文件末尾）
@@ -1126,6 +1159,21 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.ping:
         return cmd_ping(cfg, feeds)
+    if args.schedule:
+        if not cfg.adaptive_schedule:
+            print("未启用 adaptive_schedule，每次定时触发均刷新全部启用源。")
+            return 0
+        schedule.show(cfg, feeds, int(time.time()))
+        return 0
+    if (cfg.adaptive_schedule and os.environ.get("LOCAL_RSS_SCHEDULED") == "1"
+            and not args.feeds and not args.force):
+        now = int(time.time())
+        due = [f for f in feeds if f.mirror_ssh or schedule.due(cfg, f, now)]
+        mirrors = sum(bool(f.mirror_ssh) for f in due)
+        print(f"[调度] {len(due) - mirrors} 个源到期，{mirrors} 个远端镜像")
+        if not due:
+            return 0
+        feeds = due
     with _stop_signals() as stop:
         return _refresh(cfg, feeds, stop, refresh_start, force=args.force, keep_tabs=args.keep_tabs)
 
