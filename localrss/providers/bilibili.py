@@ -352,7 +352,8 @@ _PLAYER_RE = re.compile(
 # 在 state 里保留原封面，切换回官方播放器或关闭嵌入时可还原卡片。
 _HOSTED_PLAYER_RE = re.compile(
     r'<iframe data-bili-cover="(?P<cover>[^"]*)" [^>]*></iframe>'
-    r'<p><a href="[^"]*">独立播放</a> · <a href="[^"]*">在 B 站观看</a></p>'
+    # 旧版缓存还带一行播放链接，重新渲染时一并清掉。
+    r'(?:<p><a href="[^"]*">独立播放</a> · <a href="[^"]*">在 B 站观看</a></p>)?'
 )
 
 
@@ -378,8 +379,6 @@ def _apply_player(item: Item, style: str, origin: str = "", key: bytes = b"") ->
                 f'title="{card["title"]}" width="640" height="360" frameborder="0" '
                 'style="display:block;width:100%;height:auto;aspect-ratio:16/9;border:0" '
                 'allow="fullscreen; picture-in-picture" allowfullscreen="true"></iframe>'
-                f'<p><a href="{origin}/watch/{link}">独立播放</a> · '
-                f'<a href="{card["url"]}">在 B 站观看</a></p>'
             )
         if cover:
             # 阅读器拦截 iframe 或播放器留白时，点封面也能直接去视频页。

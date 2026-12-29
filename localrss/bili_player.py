@@ -63,8 +63,6 @@ def trial_item(v: Video, origin: str) -> Item:
         'style="display:block;width:100%;height:auto;aspect-ratio:16/9;border:0" '
         'frameborder="0" allowfullscreen="true" allow="fullscreen; picture-in-picture" '
         'title="2× 试播"></iframe>'
-        f'<p><a href="{url}">独立播放</a> · '
-        f'<a href="{VIDEO_URL}{v.bvid}">在 B 站观看</a></p>'
     )
     return Item(id=f"bili-preview:{v.bvid}", title=v.title, link=url, content=body,
                 published=parsedate_to_datetime(v.date) if v.date else None)

@@ -141,7 +141,7 @@ feeds:
       # 在每条正文开头放 UP 主头像（RSS 没有「每条一个图标」的字段，只能这样带出来）
       show_avatar: false
       # 视频动态内嵌播放器（<iframe>）
-      #   self_hosted PowerLinux 私网播放器，默认 2×，保留独立播放和原站链接
+      #   self_hosted PowerLinux 私网播放器，默认 2×，点击视频标题可打开原站
       #   mobile      移动版 html5mobileplayer —— 喂渐进式 mp4，iOS 能播；
       #               但在 <video> 上写死了 playsinline，iOS 拿不到原生全屏
       #   html5player blackboard/html5player —— 不带 playsinline，

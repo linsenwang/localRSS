@@ -40,17 +40,25 @@ class BilibiliPlayerTests(unittest.TestCase):
             })
             provider.postprocess([item], None)
             hosted = item.content
-            self.assertEqual(hosted.count("独立播放"), 2)
-            self.assertEqual(hosted.count("在 B 站观看"), 2)
+            self.assertNotIn("独立播放", hosted)
+            self.assertNotIn("在 B 站观看", hosted)
+            self.assertNotIn("/watch/", hosted)
+            self.assertEqual(hosted.count(f'href="{bilibili.VIDEO_URL}{bv}"'), 2)
             self.assertNotIn("blackboard/", hosted)
             self.assertNotIn("<img", hosted)
             frames = Frames(hosted).frames
             self.assertEqual(len(frames), 2)
             for frame in frames:
                 self.assertTrue(frame["src"].startswith(origin + "/embed/" + bv + "?v="))
-                self.assertIn(frame["src"].replace("/embed/", "/watch/"), hosted)
                 token, = parse_qs(urlsplit(frame["src"]).query)["v"]
                 self.assertEqual(verified_metadata(key_path.read_bytes(), bv, token), (title, cover))
+            # 新旧卡片混排的合集，升级时只删除旧版生成的链接行。
+            watch = frames[0]["src"].replace("/embed/", "/watch/")
+            legacy = (f'<p><a href="{watch}">独立播放</a> · '
+                      f'<a href="{bilibili.VIDEO_URL}{bv}">在 B 站观看</a></p>')
+            item.content = hosted.replace("</iframe>", "</iframe>" + legacy, 1)
+            provider.postprocess([item], None)
+            self.assertEqual(item.content, hosted)
             provider.postprocess([item], None)
             self.assertEqual(item.content, hosted)
             provider.options["embed_player"] = False

@@ -174,6 +174,8 @@ class TrialTests(unittest.TestCase):
         entry, = ElementTree.fromstring(rss).findall("channel/item")
         self.assertEqual(entry.findtext("guid"), "bili-preview:" + self.bv)
         self.assertIn("/embed/" + self.bv, entry.findtext("description"))
+        self.assertNotIn("独立播放", rss)
+        self.assertNotIn("在 B 站观看", rss)
         self.assertNotIn("bilivideo.com", rss)
         page = trial.player_page(self.videos[self.bv], self.videos, False)
         self.assertNotIn("@@", page)
