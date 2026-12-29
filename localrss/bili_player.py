@@ -6,6 +6,7 @@ import argparse
 import html
 import json
 import logging
+import os
 import re
 import shutil
 import time
@@ -74,14 +75,15 @@ def trial_feed(videos: dict[str, Video], origin: str) -> str:
     return build_rss("B 站 · 2× 试播", origin + "/", items=items, self_url=origin + "/trial.xml")
 
 
-def player_page(video: Video, videos: dict[str, Video], embed: bool, token: str = "") -> str:
+def player_page(video: Video, videos: dict[str, Video], embed: bool, token: str = "",
+                mac_origin: str = "") -> str:
     links = "".join(
         f'<a href="/watch/{v.bvid}" aria-current="{str(v == video).lower()}">'
         f'<span>{index:02}</span>{html.escape(v.title)}</a>'
         for index, v in enumerate(list(videos.values())[:5], 1)
     ) if not embed and not token else ""
     values = dict(mode="embed" if embed else "watch", bvid=video.bvid, links=links,
-                  query="?v=" + token if token else "",
+                  query="?v=" + token if token else "", mac_origin=html.escape(mac_origin),
                   title=html.escape(video.title), cover=html.escape(video.cover))
     return re.sub(r"@@(\w+)@@", lambda m: values[m[1]], TEMPLATE.read_text(encoding="utf-8"))
 
@@ -248,6 +250,23 @@ class Handler(BaseHTTPRequestHandler):
     player_key: bytes | None = None
     shared_host: str | None = None
     shared_https_host: str | None = None
+    # 可选的 Mac 取流节点。只有原始页面服务器会把它发给指定设备。
+    mac_origin = ""
+    mac_clients: tuple[str, ...] = ()
+    # 取流节点只处理来自指定页面的签名请求。
+    page_origin = ""
+
+    def end_headers(self):
+        if self.page_origin and getattr(self, "headers", {}).get("Origin") == self.page_origin:
+            self.send_header("Access-Control-Allow-Origin", self.page_origin)
+            self.send_header("Vary", "Origin")
+        super().end_headers()
+
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
 
     def log_message(self, *args):
         pass
@@ -311,9 +330,18 @@ class Handler(BaseHTTPRequestHandler):
         try:
             request = urlsplit(self.path)
             path = request.path
+            peer = self.headers.get("X-Forwarded-For", "").split(",")[-1].strip()
             v = self.shared_video
-            videos = {v.bvid: v} if v else catalog(FEED)
-            if not videos:
+            if self.page_origin:
+                if (self.headers.get("Origin") != self.page_origin
+                        or peer not in self.mac_clients or host != self.shared_https_host):
+                    return self.send_error(403)
+                if not path.startswith(("/preload/", "/stream/")):
+                    return self.send_error(404)
+                videos = {}
+            else:
+                videos = {v.bvid: v} if v else catalog(FEED)
+            if not videos and not self.page_origin:
                 return self.send_body("text/plain", "订阅里暂时没有视频", 404)
             if path == "/trial.xml":
                 scheme = "https" if host == self.shared_https_host else "http"
@@ -345,11 +373,12 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 return self.send_error(404)
             if action in ("watch", "embed"):
-                return self.send_body("text/html", player_page(video, videos, action == "embed", token))
-            if self.headers.get("Sec-Fetch-Site") == "cross-site":
+                origin = self.mac_origin if token and peer in self.mac_clients else ""
+                return self.send_body("text/html", player_page(video, videos, action == "embed", token, origin))
+            if not self.page_origin and self.headers.get("Sec-Fetch-Site") == "cross-site":
                 return self.send_error(403)
             if action == "preload":
-                if self.command != "GET" or self.headers.get("X-Player-Preload") != "1":
+                if self.command != "GET" or (not self.page_origin and self.headers.get("X-Player-Preload") != "1"):
                     return self.send_error(403)
                 preload(bv)
                 return self.send_body("text/plain", "")
@@ -402,6 +431,15 @@ def single_video_handler(video: Video, host: str, https_host: str | None = None,
     return SingleVideoHandler
 
 
+def media_handler(host: str, origin: str, key: bytes):
+    """Mac 的签名取流节点，只接受指定页面的跨域媒体请求。"""
+    class MediaHandler(Handler):
+        shared_https_host = host
+        page_origin = origin
+        player_key = key
+    return MediaHandler
+
+
 if __name__ == "__main__":
     logging.basicConfig(format="%(asctime)s %(levelname)s %(message)s")
     parser = argparse.ArgumentParser(description=__doc__)
@@ -410,11 +448,22 @@ if __name__ == "__main__":
     parser.add_argument("--https-host", help="Tailscale Serve 的 HTTPS 主机名，可带端口")
     parser.add_argument("--video", help="兼容原试播入口的单个 BV 号")
     parser.add_argument("--key-file", type=Path, help="验证 RSS 播放链接的密钥文件")
+    parser.add_argument("--page-origin", help="仅为该 HTTPS 播放页提供签名取流，不读取本地订阅")
+    parser.add_argument("--mac-origin", default=os.environ.get("BILI_MAC_ORIGIN", ""))
+    parser.add_argument("--mac-clients", default=os.environ.get("BILI_MAC_CLIENTS", ""),
+                        help="允许使用取流节点的 Tailscale IP，以逗号分隔")
     args = parser.parse_args()
     handler = Handler
+    if args.page_origin or args.mac_origin:
+        if not args.mac_clients or not args.key_file or bool(args.page_origin) == bool(args.mac_origin):
+            parser.error("请指定 --mac-clients、--key-file 及唯一的节点角色")
+        if not re.fullmatch(r"https://[a-z0-9.-]+\.ts\.net(:[0-9]{1,5})?", args.page_origin or args.mac_origin):
+            parser.error("节点地址需为 Tailscale Serve 的 HTTPS 地址")
     if args.key_file and not args.https_host:
         parser.error("私网签名播放需配置 --https-host")
-    if args.tailnet_ip or args.video or args.https_host:
+    if args.page_origin:
+        handler = media_handler(args.https_host, args.page_origin, read_player_key(args.key_file))
+    elif args.tailnet_ip or args.video or args.https_host:
         video = catalog(FEED).get(args.video)
         if not args.tailnet_ip or not video:
             parser.error("私网试播需同时提供 --tailnet-ip 和订阅中存在的 --video")
@@ -422,8 +471,12 @@ if __name__ == "__main__":
             parser.error("请提供 Tailscale Serve 的 ts.net 主机名")
         key = read_player_key(args.key_file) if args.key_file else None
         handler = single_video_handler(video, f"{args.tailnet_ip}:{args.port}", args.https_host, key)
+        handler.mac_origin = args.mac_origin
+    if args.mac_clients:
+        handler.mac_clients = tuple(args.mac_clients.split(","))
     with ThreadingHTTPServer(("127.0.0.1", args.port), handler) as server:
-        print(f"本机试播 http://127.0.0.1:{args.port}/   测试订阅 /trial.xml", flush=True)
+        role = "签名取流" if args.page_origin else "播放器"
+        print(f"{role} http://127.0.0.1:{args.port}/", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

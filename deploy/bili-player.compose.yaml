@@ -10,6 +10,9 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     working_dir: /app
+    environment:
+      BILI_MAC_ORIGIN: "${BILI_MAC_ORIGIN:-}"
+      BILI_MAC_CLIENTS: "${BILI_MAC_CLIENTS:-}"
     volumes:
       - ./localrss:/app/localrss:ro
       - ./output:/app/output:ro

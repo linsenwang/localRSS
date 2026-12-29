@@ -48,7 +48,7 @@ footer a{white-space:nowrap}
  footer span{font-size:12px}
 }
 </style>
-<body class="@@mode@@">
+<body class="@@mode@@" data-mac-origin="@@mac_origin@@">
 <main>
 <header><div class="brand"><svg width="26" height="22" viewBox="0 0 26 22" aria-hidden="true"><path d="M1 2v18l12-9zm12 0v18l12-9z"/></svg>2× 播放器</div><a href="https://www.bilibili.com/video/@@bvid@@" target="_blank" rel="noopener">在 B 站观看 ↗</a></header>
 <section class="stage" aria-label="播放器">
@@ -94,6 +94,18 @@ for (const rate of [1, 1.25, 1.5, 2, 2.5, 3]) {
   rates.append(button)
 }
 indicate(speed)
+const streamPath = '/stream/@@bvid@@@@query@@'
+const preloadPath = '/preload/@@bvid@@@@query@@'
+const alternate = document.body.dataset.macOrigin
+let mediaOrigin = ''
+let startupTimer
+// iPad 可使用桌面 UA，因此还要检查触控能力。探测不阻塞用户点击。
+if (alternate && navigator.platform === 'MacIntel' && !navigator.maxTouchPoints) {
+  fetch(alternate + streamPath, {method: 'HEAD', cache: 'no-store', credentials: 'omit'})
+    .then(response => {
+      if (response.ok && !video.hasAttribute('src')) mediaOrigin = alternate
+    }).catch(() => {})
+}
 // 只预热用户停留查看的视频。手机在点击前不请求视频字节。
 let warmTimer
 let visible = false
@@ -111,16 +123,32 @@ function scheduleWarmup() {
   if (!visible || document.hidden || navigator.connection?.saveData) return
   warmTimer = setTimeout(() => {
     stopWarmup()
-    fetch('/preload/@@bvid@@@@query@@', {
-      headers: {'X-Player-Preload': '1'}, cache: 'no-store', credentials: 'omit'
-    }).catch(() => {}) // 预热失败不影响点击播放
+    const target = mediaOrigin
+    fetch(target + preloadPath, {
+      headers: target ? {} : {'X-Player-Preload': '1'}, cache: 'no-store', credentials: 'omit'
+    }).then(response => {
+      if (!response.ok && target && !video.hasAttribute('src')) mediaOrigin = ''
+    }).catch(() => {
+      if (target && !video.hasAttribute('src')) mediaOrigin = ''
+    })
   }, 350)
 }
 if (observer) {
   observer.observe(stage)
   document.addEventListener('visibilitychange', scheduleWarmup)
 }
+function fallback() {
+  clearTimeout(startupTimer)
+  const position = video.currentTime
+  mediaOrigin = ''
+  video.removeAttribute('crossorigin')
+  video.src = streamPath
+  if (position > 0) video.currentTime = position
+  setSpeed(speed)
+  play()
+}
 function failed() {
+  if (mediaOrigin) return fallback()
   notice.hidden = false
   notice.querySelector('span').textContent = ({
     2: '视频传输中断',
@@ -130,16 +158,28 @@ function failed() {
   start.hidden = true
   rates.hidden = true
 }
+function play() {
+  const src = video.src
+  video.play().catch(e => {
+    if (e.name !== 'AbortError' && video.src === src) failed()
+  })
+}
 function toggle() {
   if (!video.paused) return video.pause()
   if (!video.hasAttribute('src')) {
     stopWarmup()
-    video.src = '/stream/@@bvid@@@@query@@'
+    if (mediaOrigin) {
+      video.crossOrigin = 'anonymous'
+      startupTimer = setTimeout(() => {
+        if (mediaOrigin && !video.paused && !video.currentTime) fallback()
+      }, 4500)
+    }
+    video.src = mediaOrigin + streamPath
     setSpeed(speed)
     start.hidden = true
     video.controls = true
   }
-  video.play().catch(e => { if (e.name !== 'AbortError') failed() })
+  play()
 }
 start.onclick = toggle
 document.querySelector('#retry').onclick = () => {
@@ -152,8 +192,11 @@ document.querySelector('#retry').onclick = () => {
 }
 video.addEventListener('loadedmetadata', () => setSpeed(speed))
 video.addEventListener('ratechange', () => indicate(video.playbackRate))
-video.addEventListener('error', failed)
-video.addEventListener('playing', showRates)
+video.addEventListener('error', () => { if (video.error) failed() })
+video.addEventListener('playing', () => {
+  clearTimeout(startupTimer)
+  showRates()
+})
 video.addEventListener('pause', showRates)
 stage.addEventListener('pointermove', showRates)
 stage.addEventListener('touchstart', showRates, {passive:true})

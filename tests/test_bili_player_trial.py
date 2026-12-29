@@ -78,6 +78,50 @@ class TrialTests(unittest.TestCase):
         stream.headers["Content-Range"] = f"bytes {first}-{first + len(data) - 1}/{total}"
         return stream
 
+    def test_mac_route_is_opt_in_and_media_node_does_not_publish_a_feed(self):
+        key = b"k" * 32
+        link = self.bv + "?v=" + video_token(key, self.bv, "title", "")
+        mac = "mac.example.ts.net:8443"
+        server = "origin.example.ts.net:9443"
+        sender = "100.64.0.24"
+        origin = "https://" + server
+
+        def start(handler):
+            handler.mac_clients = (sender,)
+            httpd = trial.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            self.addCleanup(httpd.server_close)
+            self.addCleanup(httpd.shutdown)
+            return httpd.server_port
+
+        def get(port, route, host=mac, peer=sender, page=origin, method="GET"):
+            conn = HTTPConnection("127.0.0.1", port, timeout=3)
+            self.addCleanup(conn.close)
+            conn.request(method, route, headers={"Host": host, "X-Forwarded-For": peer,
+                                                  "Origin": page, "Sec-Fetch-Site": "cross-site"})
+            with conn.getresponse() as r:
+                return r.status, r.getheader("Access-Control-Allow-Origin"), r.read()
+
+        main = trial.single_video_handler(self.videos[self.bv], "100.64.0.1:8670", server, key)
+        main.mac_origin = "https://" + mac
+        primary = start(main)
+        edge = start(trial.media_handler(mac, origin, key))
+        for route in ("embed", "watch"):
+            path = f"/{route}/{link}"
+            self.assertIn(main.mac_origin.encode(), get(primary, path, server)[2])
+            self.assertNotIn(main.mac_origin.encode(), get(primary, path, server, "100.64.0.9")[2])
+            self.assertNotIn(main.mac_origin.encode(), get(primary, f"/{route}/{self.bv}", server)[2])
+        with patch.object(trial, "catalog") as catalog, patch.object(trial, "preload") as preload:
+            self.assertEqual(get(edge, "/stream/" + link, method="HEAD"), (200, origin, b""))
+            self.assertEqual(get(edge, "/preload/" + link), (200, origin, b""))
+            self.assertEqual(get(edge, "/preload/" + link, page="https://other.invalid")[:2], (403, None))
+            self.assertEqual(get(edge, "/preload/" + link, peer=sender + ", 100.64.0.9")[0], 403)
+            self.assertEqual(get(edge, "/preload/" + self.bv)[0], 404)
+            for path in ("/", "/trial.xml", "/watch/" + link, "/embed/" + link, "/bili.sgmodule"):
+                self.assertEqual(get(edge, path)[0], 404)
+            preload.assert_called_once_with(self.bv)
+            catalog.assert_not_called()
+
     def test_preload_only_once_then_stream_exact_ranges(self):
         handler = trial.single_video_handler(self.videos[self.bv], "100.64.0.1:8669")
         server = trial.ThreadingHTTPServer(("127.0.0.1", 0), handler)
