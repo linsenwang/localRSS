@@ -33,8 +33,14 @@ _TERMINAL_NOTIFIER_CANDIDATES = (
 )
 
 
-def _terminal_notifier() -> str:
+_NNW_NOTIFIER = Path.home() / "Applications/Local RSS.app/Contents/MacOS/terminal-notifier"
+
+
+def _terminal_notifier(open_app: str = "") -> str:
     """找到 terminal-notifier 就返回路径，没有返回空串。"""
+    # 横幅左侧使用发送应用的图标。专用副本由 tools/install_nnw_notifier.sh 安装。
+    if open_app == "NetNewsWire" and _NNW_NOTIFIER.is_file():
+        return str(_NNW_NOTIFIER)
     for path in _TERMINAL_NOTIFIER_CANDIDATES:
         if Path(path).exists():
             return path
@@ -76,7 +82,7 @@ def send(title: str, body: str, subtitle: str = "", open_app: str = "") -> bool:
     `open_app` 是点击通知时要打开的应用（应用名或 .app 路径，如 "NetNewsWire"）。
     只有 terminal-notifier 在的时候生效；留空 = 点击时不做事。
     """
-    exe = _terminal_notifier()
+    exe = _terminal_notifier(open_app)
     if exe:
         ok, detail = _send_terminal_notifier(exe, title, body, subtitle, open_app)
         if ok:

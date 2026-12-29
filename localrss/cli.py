@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 from . import feed as feed_mod
 from . import notify
 from . import providers
+from . import reader
 from . import websub
 from .archive import Archive, human_size
 from .bilibili_history import backup_daily
@@ -350,7 +351,7 @@ def _run_feed(feed_cfg, cfg: Config, bridge: Bridge | None, force: bool = False,
         "path": str(output_path),
         "changed": changed,
         "digest": (hashlib.sha256(rss.encode("utf-8")).hexdigest()
-                   if changed and os.environ.get("LOCAL_RSS_CHANGE_FILE") else None),
+                   if changed and (cfg.refresh_nnw or os.environ.get("LOCAL_RSS_CHANGE_FILE")) else None),
         "total": len(visible),
         "added": added,
         "new_visible": new_visible,
@@ -784,6 +785,8 @@ def main(argv: list[str] | None = None) -> int:
             Path(marker).write_text(json.dumps(published), encoding="utf-8")
         except OSError as e:
             print(f"[刷新] 无法写入更新标记：{e}", file=sys.stderr)
+    if changed and cfg.refresh_nnw:
+        reader.schedule_refresh(published, cfg.state_dir / "hub.json", cfg.log_dir / "nnw.log")
     # 有新内容就发一条 macOS 通知（桌面上一眼看到，不用翻日志）。
     # 汇总成一条：五个源各发一条会刷屏。中断的那次不发 —— 结果不完整。
     if cfg.notify and news:

@@ -182,7 +182,7 @@ class OutputTests(unittest.TestCase):
 
         config = self.root / "config.yaml"
         config.write_text(
-            "output: {base_url: https://example.org, hub_url: https://example.org/hub}\n"
+            "output: {base_url: https://example.org, hub_url: https://example.org/hub, refresh_nnw: true}\n"
             "feeds:\n  - {id: local, type: test, site_url: https://example.org}\n"
         )
         marker = self.root / "changed"
@@ -191,6 +191,7 @@ class OutputTests(unittest.TestCase):
               patch.dict(os.environ, LOCAL_RSS_CHANGE_FILE=str(marker)),
               patch.object(cli, "_setup_signals"),
               patch.object(cli, "_notify_hub") as ping,
+              patch.object(cli.reader, "schedule_refresh") as refresh,
               patch.object(cli.notify, "send") as notify):
             self.assertEqual(cli.main(["-c", str(config)]), 0)
             self.assertEqual(json.loads(marker.read_text()), {
@@ -203,14 +204,31 @@ class OutputTests(unittest.TestCase):
             self.assertEqual([p.stat().st_mtime for p in paths], [1, 1])
             self.assertFalse(marker.exists())
             ping.assert_called_once()
+            refresh.assert_called_once()
             Local.content = "two"
             self.assertEqual(cli.main(["-c", str(config)]), 0)
             self.assertEqual(json.loads(marker.read_text()), {
                 "https://example.org/local.xml": hashlib.sha256(paths[0].read_bytes()).hexdigest(),
             })
             self.assertEqual(ping.call_count, 2)
+            self.assertEqual(refresh.call_count, 2)
+            self.assertEqual(refresh.call_args.args[0], json.loads(marker.read_text()))
             notify.assert_called_once()
             self.assertIn("two", paths[0].read_text())
+
+            # 正常的 run.sh 不设置外部更新标记，后台任务依然需要本轮摘要。
+            os.environ.pop("LOCAL_RSS_CHANGE_FILE")
+            Local.content = "three"
+            self.assertEqual(cli.main(["-c", str(config)]), 0)
+            self.assertEqual(refresh.call_count, 3)
+            self.assertEqual(refresh.call_args.args[0], {
+                "https://example.org/local.xml": hashlib.sha256(paths[0].read_bytes()).hexdigest(),
+            })
+            config.write_text(config.read_text().replace("refresh_nnw: true", "refresh_nnw: false"))
+            Local.content = "four"
+            self.assertEqual(cli.main(["-c", str(config)]), 0)
+            self.assertEqual(refresh.call_count, 3)
+            self.assertEqual(ping.call_count, 4)
 
 
 if __name__ == "__main__":

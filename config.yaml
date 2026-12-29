@@ -35,7 +35,11 @@ output:
   # 点通知时打开哪个应用（macOS 的 `open -a`，写应用名或 .app 路径）。
   # 需要 terminal-notifier（brew install terminal-notifier）；没装就退回 osascript，
   # 那条通知点了会打开「脚本编辑器」，这里配的应用不生效。
+  # 运行 tools/install_nnw_notifier.sh 可让通知左侧使用 NNW 图标，首次需允许 Local RSS 通知。
   notify_app: NetNewsWire
+  # RSS 文件有变化时，后台等 WebSub 推送，再刷新 NNW。退出时后台启动，不抢焦点。
+  # 需要 Hammerspoon 常驻、启用 hs.ipc 并有辅助功能权限。查看 logs/nnw.log 诊断。
+  refresh_nnw: true
   # 每个源最多保留多少条（默认值，可被各个 feed 的 history 覆盖）。
   # 注意这是「条数」上限，不按体积算：带全文的源每条体积大得多，所以单独调小了。
   # 这只影响 RSS 里显示多少条 —— 滚出窗口的条目不会丢，见下面的 archive。

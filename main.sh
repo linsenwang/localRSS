@@ -15,7 +15,8 @@
 #   ./main.sh log [行数]         看最近抓取日志（默认 20 行）
 #   ./main.sh restart|stop|start 控制定时抓取、HTTP 和 Hub 服务
 #
-# 手动和定时抓取都会在 RSS 变化时通知 WebSub hub，不自动刷新 NetNewsWire。
+# 手动和定时抓取在 RSS 变化时通知 WebSub hub。output.refresh_nnw 开启时，
+# 在后台等推送后刷新 NetNewsWire，详见 logs/nnw.log。
 #
 # 手动优先级高于定时任务：撞上正在跑的那次刷新时，定时任务会跳过，而这里会
 # 先把它干掉再接管（后台那次可能已经卡住了）。不想接管就

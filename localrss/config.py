@@ -63,6 +63,7 @@ class Config:
     #: 同时抓几个源；1 = 串行。并发按站点分组，见 cli._group_key
     concurrency: int
     feeds: list[FeedConfig]
+    refresh_nnw: bool = False
 
     @property
     def archive_rotate_bytes(self) -> int:
@@ -156,6 +157,7 @@ def load_config(path: str | Path) -> Config:
         notify=bool(output_cfg.get("notify", True)),
         # 没写这个键 = 点击通知不打开应用（退回原来的行为）
         notify_app=str(output_cfg.get("notify_app") or "").strip(),
+        refresh_nnw=bool(output_cfg.get("refresh_nnw", False)),
         # 顶层 concurrency：同时抓几个源。默认 1 = 保持原来的串行行为。
         concurrency=max(1, int(raw.get("concurrency", 1) or 1)),
         exclude_keywords=[
