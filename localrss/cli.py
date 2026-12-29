@@ -437,6 +437,7 @@ def cmd_archive_dump(
 
 
 def main(argv: list[str] | None = None) -> int:
+    refresh_start = time.monotonic()
     parser = argparse.ArgumentParser(
         prog="rss.py",
         description="用 Kimi WebBridge 抓取动态并生成 RSS",
@@ -599,23 +600,16 @@ def main(argv: list[str] | None = None) -> int:
     concurrency = max(1, min(cfg.concurrency, len(groups)))
 
     # 同站共用一个 Bridge/session，允许同页预取，导航和后处理仍然串行。
+    browser_groups = {key: group for key, group in groups.items() if _needs_browser(group[0], types)}
     bridges: dict[str, Bridge] = {}
-    if any(_needs_browser(f, types) for f in feeds):
+
+    def prepare_bridges() -> None:
         probe = Bridge(
             url=cfg.bridge_url, session=cfg.session, browser=cfg.browser,
             stop=stop.is_set,
         )
-        try:
-            check_bridge(probe)
-        except BridgeError as e:
-            print(str(e), file=sys.stderr)
-            return 3
-        except StopRequested:
-            print("[停止] 启动阶段收到停止信号，本次不抓取。", file=sys.stderr)
-            return 130
-        for key, group in groups.items():
-            if not _needs_browser(group[0], types):
-                continue
+        check_bridge(probe)
+        for key in browser_groups:
             bridges[key] = Bridge(
                 url=cfg.bridge_url,
                 session=_group_session(cfg.session, key, concurrency),
@@ -685,10 +679,27 @@ def main(argv: list[str] | None = None) -> int:
 
     executor = ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="feed")
     try:
-        futures = {
-            executor.submit(run_group, key, group): key
-            for key, group in groups.items()
-        }
+        # 本地和直连源在 daemon/浏览器就绪前就能开工。串行模式保留配置顺序。
+        futures = {}
+        pending_groups = groups
+        if browser_groups:
+            if concurrency > 1:
+                pending_groups = browser_groups
+                for key, group in groups.items():
+                    if key not in browser_groups:
+                        futures[executor.submit(run_group, key, group)] = key
+            try:
+                prepare_bridges()
+            except BridgeError as e:
+                print(str(e), file=sys.stderr)
+                if not futures:
+                    return 3
+                # 已启动的源仍要正常汇总和推送。
+                failed += sum(len(group) for group in browser_groups.values())
+                pending_groups = {}
+
+        for key, group in pending_groups.items():
+            futures[executor.submit(run_group, key, group)] = key
         for fut in as_completed(futures):
             # 并发组有独立 session，抓完即关，不等其他站点、全文或 hub。
             key = futures[fut]
@@ -802,7 +813,7 @@ def main(argv: list[str] | None = None) -> int:
         line = "[本轮] 没有新条目进 RSS"
     if failed:
         line += f"；{failed} 个源失败"
-    print(line)
+    print(f"{line}（抓取总耗时 {time.monotonic() - refresh_start:.2f}s）")
     return 1 if failed else 0
 
 

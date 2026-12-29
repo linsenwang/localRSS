@@ -28,6 +28,18 @@ class BrowserTests(unittest.TestCase):
         cache.start()
         self.addCleanup(cache.stop)
 
+    def test_daemon_only_starts_when_offline_and_does_not_inherit_lock(self):
+        bridge = Bridge()
+        with (patch.dict(os.environ, LOCAL_RSS_WEBBRIDGE_BIN="/fake/bridge"),
+              patch.object(bridge, "ping", side_effect=[False, True, True]),
+              patch.object(bridge, "daemon_status", side_effect=[None, {}]),
+              patch("localrss.bridge.subprocess.run") as run, redirect_stderr(StringIO())):
+            cli.check_bridge(bridge)
+            cli.check_bridge(bridge)
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0], ["/fake/bridge", "start"])
+            self.assertTrue(run.call_args.kwargs["close_fds"])
+
     def test_bilibili_shares_one_site(self):
         feeds = [
             FeedConfig("dyn", "bilibili", site_url="https://t.bilibili.com/"),
@@ -114,6 +126,40 @@ class OutputTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+
+    def test_local_source_starts_during_bridge_check_and_survives_failure(self):
+        config = self.root / "config.yaml"
+        config.write_text(
+            "concurrency: 2\noutput: {notify: false}\nfeeds:\n"
+            "  - {id: browser, type: bilibili}\n"
+            "  - {id: local, type: test, site_url: https://example.org}\n"
+        )
+        marker = self.root / "changed"
+        ready = threading.Barrier(2, timeout=3)
+
+        class Local(Provider):
+            needs_browser = False
+
+            def setup(self, bridge):
+                ready.wait()
+
+            def fetch(self, bridge, known_ids):
+                return [Item("id", content="local")]
+
+        def check(bridge):
+            ready.wait()
+            raise BridgeError("offline")
+
+        with (patch.dict(providers._REGISTRY, test=Local),
+              patch.dict(os.environ, LOCAL_RSS_CHANGE_FILE=str(marker)),
+              patch.object(cli, "_setup_signals"), patch.object(cli, "check_bridge", check),
+              patch.object(Bridge, "close_session") as close,
+              redirect_stdout(StringIO()), redirect_stderr(StringIO())):
+            self.assertEqual(cli.main(["-c", str(config)]), 1)
+            close.assert_not_called()
+        self.assertTrue(marker.exists())
+        self.assertTrue((self.root / "output/local.xml").exists())
+        self.assertFalse((self.root / "output/browser.xml").exists())
 
     def test_compare_only_ignores_timestamp_and_avatar_host(self):
         path = self.root / "out.xml"

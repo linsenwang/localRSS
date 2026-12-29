@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -248,6 +249,26 @@ class Bridge:
         return closed, left
 
 
+def _start_daemon(bridge: Bridge, binary: str) -> None:
+    """仅 run.sh 提供启动命令。子进程不能继承刷新锁或输出管道。"""
+    print("WebBridge daemon 未运行，正在启动...", file=sys.stderr)
+    try:
+        subprocess.run([binary, "start"], close_fds=True, timeout=15,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise BridgeError(f"启动 WebBridge daemon 失败：{e}") from e
+
+    # 同时有其他程序启动 daemon 时，start 可能非零，以实际服务状态为准。
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if bridge.stop and bridge.stop():
+            raise StopRequested()
+        if bridge.daemon_status() is not None:
+            return
+        time.sleep(0.25)
+    raise BridgeError(f"启动后仍连不上 WebBridge daemon ({bridge.url})")
+
+
 def check_bridge(bridge: Bridge) -> None:
     """确保 WebBridge 可用；浏览器没窗口（扩展掉线）时先自己开一个。
 
@@ -259,7 +280,13 @@ def check_bridge(bridge: Bridge) -> None:
     if bridge.ping():
         return
 
-    if bridge.daemon_status() is None:
+    running = bridge.daemon_status() is not None
+    binary = os.environ.get("LOCAL_RSS_WEBBRIDGE_BIN")
+    if not running and binary:
+        _start_daemon(bridge, binary)
+        if bridge.ping():
+            return
+    elif not running:
         raise BridgeError(
             f"连不上 Kimi WebBridge daemon ({bridge.url})。请先启动它：\n"
             "  ~/.kimi-webbridge/bin/kimi-webbridge start\n"

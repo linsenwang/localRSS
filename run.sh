@@ -3,7 +3,7 @@
 #
 # 和直接跑 `python3 rss.py` 的区别：
 #   1. 补上 cron/launchd 里缺失的 PATH
-#   2. 先确认 WebBridge daemon 在跑，没跑就拉起来
+#   2. 授权 rss.py 按需启动 WebBridge，与本地和直连源并行
 #
 # 浏览器没窗口（扩展会掉线）不在这里管 —— rss.py 的 check_bridge 会按
 # config.yaml 的 bridge.browser 自己把窗口开出来。
@@ -72,7 +72,7 @@ is_self_descendant() {
 
 # 占着锁的是谁：所有还活着、打开着锁文件的进程。flock 挂在「打开的文件描述」
 # 上，谁的 fd 没关谁就在替那次刷新占着锁 —— run.sh 自己、它 fork 的 rss.py，
-# 还有继承了 fd 9 的 WebBridge daemon（见下面 wb_status 的 9>&-）。
+# 还有旧版本可能泄漏给 WebBridge daemon 的 fd 9。
 # 只认锁文件里记的 pid 不行：shell 一死，rss.py 就被 reparent 到 1，杀父进程
 # 根本碰不到它，锁照样收不回来。
 lock_holders() {
@@ -168,41 +168,8 @@ if [ -n "${pm_id:-}" ] && [ "$TAKEOVER" != 1 ] && [ "$#" -eq 0 ]; then
 fi
 printf '%s\n%s\n' "$$" "$last" > "$LOCK_FILE"
 
-if [ ! -x "$WEBBRIDGE_BIN" ]; then
-  log "错误：找不到 $WEBBRIDGE_BIN"
-  log "请先安装 Kimi WebBridge：https://www.kimi.com/products/kimi-webbridge"
-  exit 1
-fi
-
-# 调 webbridge 一律带 9>&-：daemon 是长命进程，继承了 fd 9 就会把单实例锁
-# 一直占着（它 fork 自己跑 run 子命令，ppid 变 1，锁再也不释放），之后每次都
-# 被判成「已有一次刷新在跑」。
-wb_status() { "$WEBBRIDGE_BIN" status 2>/dev/null 9>&- || echo '{"running":false}'; }
-
-ensure_webbridge() {
-  local status
-  status=$(wb_status)
-  if printf '%s' "$status" | grep -q '"running":true'; then
-    return 0
-  fi
-
-  # 扩展没连上不在这里拦：浏览器没窗口时扩展会掉线，rss.py 会自己开窗口再等它连上
-  # （见 config.yaml 的 bridge.browser）。在这里拦住等于不给它修的机会。
-  log "WebBridge daemon 未运行，正在启动..."
-  "$WEBBRIDGE_BIN" start >/dev/null 2>&1 9>&- || true
-  local i
-  for i in $(seq 1 15); do
-    status=$(wb_status)
-    if printf '%s' "$status" | grep -q '"running":true'; then
-      return 0
-    fi
-    sleep 1
-  done
-  log "错误：WebBridge daemon 启动失败"
-  return 1
-}
-
-ensure_webbridge || exit 1
+# 只有浏览器源才需要 daemon。由 Python 启动时关闭继承的 fd 9，防止泄漏锁。
+export LOCAL_RSS_WEBBRIDGE_BIN="$WEBBRIDGE_BIN"
 
 # 抓取和 WebSub 通知完成即退出，不再等待阅读器同步。
 LOCAL_RSS_SCHEDULED="$scheduled" "$PYTHON" "$SCRIPT_DIR/rss.py" "$@"
