@@ -65,6 +65,35 @@ class WindowTests(unittest.TestCase):
 
 
 class EditTests(WindowTests):
+    def test_held_opus_with_emoji_and_goods_links_joins_digest_once(self):
+        self.feed.options.update(image_digest_size=2, image_digest_max_age_hours=0)
+        prefix = "文" * 100
+        source = page(article(8, prefix + "[表情包_灵魂出窍]\n模型一...模型二..."))
+        self.assertEqual(self.refresh(source, BridgeError("timeout"))["held"], 1)
+        rich = (prefix + '<span class="opus-text-rich-emoji large">'
+                '<img alt="[表情包_灵魂出窍]" src="//example.com/e.png"></span>'
+                '<a href="/one">模型一...\u200b</a><a href="/two">模型二...\u200b</a>')
+        result = self.refresh(page(), body(rich))
+        self.assertEqual(result["held"], 0)
+        item, = self.state
+        self.assertTrue(item.extra["content_locked"])
+        self.assertIn("digest_pending_since", item.extra)
+        self.assertNotIn("held", item.extra)
+        self.assertEqual(self.refresh(page(article(9, "另一条")))["new_visible"], 1)
+        self.assertIn('alt="[表情包_灵魂出窍]"', self.xml)
+        self.assertIn('href="https://www.bilibili.com/two"', self.xml)
+        self.assertFalse(self.refresh(source)["changed"])
+
+    def test_emoji_and_zero_width_spaces_match_without_ignoring_emoji_edits(self):
+        source = page(article(8, "模型一...模型二[开心]开箱..."))
+        rich = '模型一...\u200b模型二<img src="/emoji" alt="[开心]">开箱全文'
+        self.assertEqual(self.refresh(source, body(rich))["new_visible"], 1)
+        edited = page(article(8, "模型一...模型二[大笑]开箱..."))
+        self.assertFalse(self.refresh(edited, body(rich))["changed"])
+        self.assertIn("[开心]", self.xml)
+        self.refresh(edited, body(rich.replace("[开心]", "[大笑]")))
+        self.assertIn("[大笑]", self.xml)
+
     def test_edited_text_refreshes_locked_body_without_republishing_guid(self):
         self.refresh(page(article(8, "第一版...")), body("第一版全文"))
         changed = self.refresh(page(article(8, "修订版...")), body("修订版全文"))

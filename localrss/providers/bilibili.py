@@ -194,12 +194,12 @@ FULLTEXT_JS = r"""
 
 
 def _text_of_html(s: str) -> str:
-    """HTML 的可见文本：去标签、还原实体，**去掉所有空白**。
-
-    去空白是为了能拿接口给的摘要去页面正文里对位置 —— 两边换行和缩进都不一样，
-    只有字能对上。
-    """
-    return re.sub(r"\s+", "", html.unescape(re.sub(r"<[^>]+>", "", s or "")))
+    """统一摘要和 opus 页的文本表示，仅用于比较，保留发布时的原始富文本。"""
+    # 摘要中的 [表情名] 在页面上是图片，直接去标签会把正文算短。
+    s = re.sub(r"""<img\b[^>]*?\salt=(["'])(\[[^"'<>\[\]]+\])\1[^>]*>""",
+               r"\2", s or "", flags=re.I)
+    # 商品链接末尾常有零宽空格，接口摘要里没有。
+    return re.sub(r"[\s\u200b]+", "", html.unescape(re.sub(r"<[^>]+>", "", s)))
 
 
 def _same_source(old: Item, fresh: Item) -> bool:
@@ -1247,6 +1247,8 @@ class BilibiliProvider(Provider):
         now = int(time.time())
         for item in merged:
             if item.id in queued:
+                # 全文已就绪，由合集队列接管。超时单发时再标记首次发布。
+                item.extra.pop("held", None)
                 item.extra.setdefault("digest_pending_since", now)
             else:
                 item.extra.pop("digest_pending_since", None)
