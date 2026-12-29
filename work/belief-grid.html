@@ -1,0 +1,77 @@
+<div id="belief-grid-study">
+  <style>
+    #belief-grid-study .board{display:grid;grid-template-columns:repeat(4,minmax(0,1fr)) 3.6em;gap:6px;max-width:330px;margin:14px auto;text-align:center;align-items:center}
+    #belief-grid-study .entry{position:relative;display:grid;min-height:46px;aspect-ratio:1}
+    #belief-grid-study .hit{position:absolute;right:3px;top:2px;pointer-events:none;font-size:12px;line-height:1}
+    #belief-grid-study .entry:has(.marked){outline:2px dashed var(--viz-series-2);outline-offset:0;border-radius:9px}
+  </style>
+  <h3>两人的预测相差至少 75 个百分点</h3>
+  <div class="text-small text-muted" style="margin-top:6px">点格子切换雨天与晴天 · 虚线框标出分歧</div>
+  <div class="board tabular-nums" id="bg-board"></div>
+  <div class="viz-row" style="justify-content:center">
+    <strong id="bg-score" class="tabular-nums" aria-live="polite"></strong>
+    <button type="button" class="btn" id="bg-clear">清空</button>
+    <button type="button" class="btn" id="bg-best">看最优解</button>
+  </div>
+</div>
+<script>
+(()=>{
+  const root=document.getElementById('belief-grid-study')
+  const grid=root.querySelector('#bg-board')
+  const cells=[], rows=[], cols=[]
+  let bits=51
+  function label(){
+    const span=document.createElement('span')
+    grid.append(span)
+    return span
+  }
+  for(let i=0;i<4;i++){
+    for(let j=0;j<4;j++){
+      const k=4*i+j
+      const box=document.createElement('div')
+      box.className='entry'
+      const btn=document.createElement('button')
+      btn.type='button'
+      btn.className='btn viz-tile'
+      btn.addEventListener('click',()=>update(bits^(1<<k),true))
+      const mark=document.createElement('span')
+      mark.className='hit'
+      mark.setAttribute('aria-hidden','true')
+      box.append(btn,mark)
+      grid.append(box)
+      cells.push({btn,mark})
+    }
+    rows.push(label())
+  }
+  for(let j=0;j<4;j++)cols.push(label())
+  label()
+  function update(mask,save=false){
+    bits=Number.isInteger(mask)&&mask>=0&&mask<=65535?mask:51
+    const r=[0,0,0,0],c=[0,0,0,0]
+    for(let k=0;k<16;k++)if(bits&(1<<k)){r[k>>2]++;c[k%4]++}
+    for(let i=0;i<4;i++){
+      rows[i].textContent=r[i]*25+'%'
+      cols[i].textContent=c[i]*25+'%'
+    }
+    let score=0
+    cells.forEach(({btn,mark},k)=>{
+      const i=k>>2,j=k%4,wet=!!(bits&(1<<k)),hit=Math.abs(r[i]-c[j])>=3
+      score+=Number(hit)
+      btn.textContent=wet?'雨':'晴'
+      btn.setAttribute('aria-pressed',String(wet))
+      btn.setAttribute('aria-label','第'+(i+1)+'行第'+(j+1)+'列，'+btn.textContent+'，甲预测'+25*r[i]+'%，乙预测'+25*c[j]+'%'+(hit?'，分歧达标':''))
+      mark.classList.toggle('marked',hit)
+      mark.textContent=hit?'◆':''
+    })
+    root.querySelector('#bg-score').textContent='分歧概率　'+score+' / 16 = '+score*6.25+'%'
+    if(save)window.openai?.setWidgetState?.({modelContent:{rainMask:bits},privateContent:null})?.catch(()=>{})
+  }
+  root.querySelector('#bg-clear').addEventListener('click',()=>update(0,true))
+  root.querySelector('#bg-best').addEventListener('click',()=>update(0x0777,true))
+  update(window.openai?.widgetState?.modelContent?.rainMask)
+  window.addEventListener('openai:set_globals',e=>{
+    const g=e.detail?.globals
+    if(g&&'widgetState' in g)update(g.widgetState?.modelContent?.rainMask)
+  })
+})()
+</script>

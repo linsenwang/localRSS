@@ -1,0 +1,57 @@
+<div id="io-risk-study">
+  <h3>生产网络里的风险分散</h3>
+  <div class="text-small text-muted" style="margin-top:4px;margin-bottom:16px">模型实验 · 劳动份额 50% · 各行业冲击独立且等方差</div>
+  <div class="viz-controls">
+    <label class="form-label">行业数量　<output class="tabular-nums" id="io-count">100</output>
+      <input class="form-range" id="io-n" type="range" min="10" max="1000" step="10" value="100">
+    </label>
+    <label class="form-label">指定给同一上游的采购占比　<output class="tabular-nums" id="io-share">60%</output>
+      <input class="form-range" id="io-c" type="range" min="0" max="100" step="1" value="60">
+    </label>
+  </div>
+  <div style="margin-top:12px">总产出对数的标准差 / 单个行业冲击的标准差</div>
+  <div id="io-comparison" class="tabular-nums" aria-live="polite">
+    <div style="display:flex;justify-content:space-between;margin:14px 0 6px"><span>平均采购</span><strong id="io-equal"></strong></div>
+    <div style="height:14px;background:var(--muted);border-radius:3px"><div id="io-first" style="height:100%;background:var(--viz-series-1);border-radius:3px"></div></div>
+    <div style="display:flex;justify-content:space-between;margin:14px 0 6px"><span>部分集中采购</span><strong id="io-mix"></strong></div>
+    <div style="height:14px;background:var(--muted);border-radius:3px"><div id="io-second" style="height:100%;background:var(--viz-series-2);border-radius:3px"></div></div>
+    <div class="text-small text-muted" style="display:flex;justify-content:space-between;margin-top:6px"><span>0%</span><span>25%</span><span>50%</span><span>75%</span><span>100%</span></div>
+    <div style="margin-top:12px">集中采购下的波动为平均采购的 <strong id="io-ratio"></strong> 倍</div>
+  </div>
+</div>
+<script>
+(()=>{
+  const root=document.getElementById('io-risk-study')
+  const el=id=>root.querySelector('#io-'+id)
+  const n=el('n'), c=el('c')
+  function paint(){
+    const count=Number(n.value), q=Number(c.value)/200
+    const a=1/Math.sqrt(count), b=Math.sqrt(q*q+(1-q*q)/count)
+    const pct=x=>(100*x).toFixed(2)+'%'
+    el('count').textContent=count
+    el('share').textContent=c.value+'%'
+    el('equal').textContent=pct(a)
+    el('mix').textContent=pct(b)
+    el('first').style.width=pct(a)
+    el('second').style.width=pct(b)
+    el('ratio').textContent=(b/a).toFixed(2)
+  }
+  function restore(snapshot){
+    const s=snapshot?.modelContent
+    n.value=Number.isFinite(s?.industries)?s.industries:100
+    c.value=Number.isFinite(s?.reservedPercent)?s.reservedPercent:60
+    paint()
+  }
+  restore(window.openai?.widgetState)
+  window.addEventListener('openai:set_globals',event=>{
+    const data=event.detail?.globals
+    if(data && 'widgetState' in data) restore(data.widgetState)
+  })
+  for(const item of [n,c]){
+    item.addEventListener('input',paint)
+    item.addEventListener('change',()=>{
+      window.openai?.setWidgetState?.({modelContent:{industries:+n.value,reservedPercent:+c.value},privateContent:null})?.catch(()=>{})
+    })
+  }
+})()
+</script>

@@ -1,0 +1,7 @@
+#!name=Bili Player (powerlinux)
+[Host]
+powerlinux.taild6a905.ts.net = 100.97.117.78
+
+[Rule]
+DOMAIN,powerlinux.taild6a905.ts.net,TAILSCALE
+IP-CIDR,100.97.117.78/32,TAILSCALE,no-resolve

@@ -1,0 +1,30 @@
+<?xml version='1.0' encoding='utf-8'?>
+<opml version="2.0">
+  <head>
+    <title>RSS 兴趣探索 2026-12-16</title>
+  </head>
+  <body>
+    <outline text="仿真与工程视频" title="仿真与工程视频">
+      <outline text="Emergent Garden" title="Emergent Garden" type="rss" xmlUrl="https://rss.linsenwang.com/youtube/user/@EmergentGarden" htmlUrl="https://www.youtube.com/@EmergentGarden" />
+      <outline text="AlphaPhoenix" title="AlphaPhoenix" type="rss" xmlUrl="https://rss.linsenwang.com/youtube/user/@AlphaPhoenixChannel" htmlUrl="https://www.youtube.com/@AlphaPhoenixChannel" />
+      <outline text="Branch Education" title="Branch Education" type="rss" xmlUrl="https://rss.linsenwang.com/youtube/user/@BranchEducation" htmlUrl="https://www.youtube.com/@BranchEducation" />
+      <outline text="Asianometry" title="Asianometry" type="rss" xmlUrl="https://rss.linsenwang.com/youtube/user/@Asianometry" htmlUrl="https://www.youtube.com/@Asianometry" />
+    </outline>
+    <outline text="数据与技术经济学" title="数据与技术经济学">
+      <outline text="Our World in Data" title="Our World in Data" type="rss" xmlUrl="https://ourworldindata.org/atom.xml" htmlUrl="https://ourworldindata.org/" />
+      <outline text="The Pudding" title="The Pudding" type="rss" xmlUrl="https://pudding.cool/feed/index.xml" htmlUrl="https://pudding.cool/" />
+      <outline text="Construction Physics" title="Construction Physics" type="rss" xmlUrl="https://www.construction-physics.com/feed" htmlUrl="https://www.construction-physics.com/" />
+      <outline text="Works in Progress" title="Works in Progress" type="rss" xmlUrl="https://www.worksinprogress.co/rss.xml" htmlUrl="https://worksinprogress.co/" />
+    </outline>
+    <outline text="AI 研究与访谈" title="AI 研究与访谈">
+      <outline text="Interconnects" title="Interconnects" type="rss" xmlUrl="https://www.interconnects.ai/feed" htmlUrl="https://www.interconnects.ai/" />
+      <outline text="Dwarkesh Podcast" title="Dwarkesh Podcast" type="rss" xmlUrl="https://www.dwarkesh.com/feed" htmlUrl="https://www.dwarkesh.com/" />
+    </outline>
+    <outline text="上次推荐中尚未订阅的源" title="上次推荐中尚未订阅的源">
+      <outline text="商业就是这样" title="商业就是这样" type="rss" xmlUrl="https://feeds.fireside.fm/thatisbiz/rss" htmlUrl="https://thatisbiz.fireside.fm/" />
+      <outline text="Doctors of Running" title="Doctors of Running" type="rss" xmlUrl="https://www.doctorsofrunning.com/feed/" htmlUrl="https://www.doctorsofrunning.com/" />
+      <outline text="What’s new · Terence Tao" title="What’s new · Terence Tao" type="rss" xmlUrl="https://terrytao.wordpress.com/feed/" htmlUrl="https://terrytao.wordpress.com/" />
+      <outline text="Chinese Cooking Demystified" title="Chinese Cooking Demystified" type="rss" xmlUrl="https://chinesecookingdemystified.substack.com/feed" htmlUrl="https://chinesecookingdemystified.substack.com/" />
+    </outline>
+  </body>
+</opml>

@@ -1,0 +1,18 @@
+<?xml version='1.0' encoding='utf-8'?>
+<opml version="2.0">
+  <head>
+    <title>RSS 试读清单</title>
+  </head>
+  <body>
+    <outline text="中文试读" title="中文试读">
+      <outline type="rss" text="商业就是这样" title="商业就是这样" xmlUrl="https://feeds.fireside.fm/thatisbiz/rss" htmlUrl="https://thatisbiz.fireside.fm/" />
+      <outline type="rss" text="字谈字畅" title="字谈字畅" xmlUrl="https://www.thetype.com/typechat/feed/" htmlUrl="https://www.thetype.com/typechat/" />
+      <outline type="rss" text="科学空间" title="科学空间" xmlUrl="https://kexue.fm/feed" htmlUrl="https://kexue.fm/" />
+    </outline>
+    <outline text="英文试读" title="英文试读">
+      <outline type="rss" text="Doctors of Running" title="Doctors of Running" xmlUrl="https://www.doctorsofrunning.com/feed/" htmlUrl="https://www.doctorsofrunning.com/" />
+      <outline type="rss" text="What’s new · Terence Tao" title="What’s new · Terence Tao" xmlUrl="https://terrytao.wordpress.com/feed/" htmlUrl="https://terrytao.wordpress.com/" />
+      <outline type="rss" text="Chinese Cooking Demystified" title="Chinese Cooking Demystified" xmlUrl="https://chinesecookingdemystified.substack.com/feed" htmlUrl="https://chinesecookingdemystified.substack.com/" />
+    </outline>
+  </body>
+</opml>

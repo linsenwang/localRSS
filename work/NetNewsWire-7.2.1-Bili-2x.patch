@@ -1,0 +1,34 @@
+--- a/Shared/Article Rendering/WebViewConfiguration.swift	
++++ b/Shared/Article Rendering/WebViewConfiguration.swift	
+@@ -165,6 +165,31 @@
+ #if os(iOS)
+ 		scripts.insert(feedInfoLabelScript, at: 0)
+ #endif
++#if os(macOS)
++		// Use the in-player menu once so the speed label stays in sync.
++		// Later manual speed changes survive pause and resume.
++		let bilibiliSpeed = #"""
++		(() => {
++		  if (location.origin !== "https://www.bilibili.com" ||
++		      location.pathname !== "/blackboard/html5player.html" ||
++		      window === window.top) return;
++
++		  const initialized = new WeakSet();
++		  document.addEventListener("playing", (event) => {
++		    const video = event.target;
++		    if (!(video instanceof HTMLVideoElement) || initialized.has(video)) return;
++		    initialized.add(video);
++		    if (video.playbackRate !== 1) return;
++		    const option = [...document.querySelectorAll(".bilibili-player-video-btn-speed-menu-list")]
++		      .find(item => /^2(?:\.0)?x$/i.test(item.textContent.trim()));
++		    if (option) option.click();
++		    if (video.playbackRate === 1) video.playbackRate = 2;
++		  }, true);
++		})();
++		"""#
++		scripts.append(WKUserScript(source: bilibiliSpeed, injectionTime: .atDocumentStart,
++		                            forMainFrameOnly: false, in: .defaultClient))
++#endif
+ 		return scripts
+ 	}()
+ 
