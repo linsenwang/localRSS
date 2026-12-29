@@ -11,19 +11,9 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PORT="${PORT:-8666}"
-HOST="${HOST:-127.0.0.1}"
-DIR="${RSS_OUTPUT_DIR:-$SCRIPT_DIR/output}"
 
 # cron/launchd/pm2 的 PATH 极简，python3 可能找不到
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
 
-mkdir -p "$DIR"
-
-echo "[serve] http://${HOST}:${PORT}/  ->  ${DIR}"
-ls -1 "$DIR"/*.xml 2>/dev/null | while read -r f; do
-  echo "[serve]   http://${HOST}:${PORT}/$(basename "$f")"
-done
-
-# exec：让 python 直接接管这个进程，pm2 的信号才能正确传下去
-exec python3 -m http.server "$PORT" --bind "$HOST" --directory "$DIR"
+# 保持调用方工作目录，RSS_OUTPUT_DIR 可传相对路径。让 PM2 直接管理服务进程。
+exec "${PYTHON:-python3}" -u "$SCRIPT_DIR/localrss/serve.py" "$@"

@@ -27,14 +27,13 @@ from __future__ import annotations
 import html
 import sys
 import time
-from datetime import datetime
 from urllib.parse import urlencode
 
-from ..bridge import Bridge, BridgeError
+from ..bridge import Bridge, BridgeError, StopRequested
 from ..models import Item
 from . import register
-from .base import Provider, retry_call
-from .bilibili import BILIBILI_LIGHT_URL
+from .base import Provider
+from .bilibili import BILIBILI_LIGHT_URL, _published
 
 API = "https://api.bilibili.com/x/msgfeed/{entry}"
 MESSAGE_PAGE = "https://message.bilibili.com/#/{tab}"
@@ -70,12 +69,14 @@ PAGE_SETTLE_S = 4.0
 
 EXTRACT_JS = r"""
 (async () => {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 20000);
   try {
     if (!['www.bilibili.com', 'message.bilibili.com'].includes(location.hostname)) {
       return { ok: false, not_on_page: true,
                error: '当前标签页不在 B 站消息中心（' + location.href + '）' };
     }
-    const r = await fetch('__URL__', { credentials: 'include' });
+    const r = await fetch('__URL__', { credentials: 'include', signal: ctrl.signal });
     const text = await r.text();
     let j = null;
     try {
@@ -86,17 +87,20 @@ EXTRACT_JS = r"""
                error: 'HTTP ' + r.status + ' 返回的不是 JSON：'
                       + text.slice(0, 80).replace(/\s+/g, ' ') };
     }
-    if (j.code !== 0) {
+    if (!r.ok || j.code !== 0) {
       return { ok: false, code: j.code, error: j.message || ('HTTP ' + r.status) };
     }
     const d = j.data || {};
     const kind = '__KIND__';
     let raw = [];
+    let latestCount = 0;
     let cursor = null;
     if (kind === 'love') {
       const total = d.total || {};
       // latest 是「上次看过之后的新赞」，total 是全部；重叠的部分在本地按 id 去重。
-      raw = ((d.latest || {}).items || []).concat(total.items || []);
+      const latest = (d.latest || {}).items || [];
+      latestCount = latest.length;
+      raw = latest.concat(total.items || []);
       cursor = total.cursor || null;
     } else {
       raw = d.items || [];
@@ -105,11 +109,14 @@ EXTRACT_JS = r"""
     return {
       ok: true,
       items: raw.map(function (x) { return pack(x, kind); }),
+      latest_count: latestCount,
       is_end: !!(cursor && cursor.is_end),
       cursor: cursor ? { id: String(cursor.id || ''), time: cursor.time || 0 } : null
     };
   } catch (e) {
     return { ok: false, error: String(e) };
+  } finally {
+    clearTimeout(timer);
   }
 
   // love 给的是 users（一次点赞可能合并了好几个人），reply / at 给的是单个 user。
@@ -169,6 +176,37 @@ def _abs_url(u: str) -> str:
 
 def _entry_label(entry: str) -> str:
     return ENTRIES.get(entry, entry)
+
+
+def _cursor(value) -> dict | None:
+    """API 和旧状态里的 id、时间可能是数字或字符串，比较前统一类型。"""
+    if not isinstance(value, dict):
+        return None
+    ident, stamp = value.get("id"), value.get("time", 0)
+    if (type(ident) not in (str, int) or not ident or not str(ident).strip()
+            or type(stamp) not in (str, int) or not str(stamp).isdecimal()
+            or len(str(stamp)) > 19):
+        return None
+    return {"id": str(ident), "time": int(stamp)}
+
+
+def _timestamp(item: Item) -> int:
+    try:
+        return max(0, int(item.published.timestamp())) if item.published else 0
+    except (OSError, ValueError, OverflowError):
+        # 极端日期在本地时区可能无法转换。此时仍能用消息 ID 判断边界。
+        return 0
+
+
+def _saved_gap(gap, entry: str) -> dict | None:
+    if (not isinstance(gap, dict) or not isinstance(gap.get("until_id"), str)
+            or not gap["until_id"].startswith(f"bilibili-notif:{entry}:")
+            or type(gap.get("until")) is not int or gap["until"] < 0):
+        return None
+    # 游标损坏时仍保留原边界，从本轮首页自然翻页，重新取得一个有效游标。
+    recent_id = gap.get("recent_id")
+    return {"cursor": _cursor(gap.get("cursor")), "until": gap["until"],
+            "until_id": gap["until_id"], "recent_id": recent_id if isinstance(recent_id, str) else ""}
 
 
 def _actors(o: dict) -> str:
@@ -291,7 +329,7 @@ class BilibiliNotifyProvider(Provider):
             host = bridge.evaluate("location.hostname") or ""
             if host == MESSAGE_HOST:
                 return
-            time.sleep(0.4)
+            self.pause(0.4)
         print(f"    [标签页] 当前标签页还没落到 {expected}，继续尝试", file=sys.stderr)
 
     def _page_url(self, entry: str, cursor: dict | None) -> str:
@@ -320,44 +358,183 @@ class BilibiliNotifyProvider(Provider):
 
     def fetch(self, bridge: Bridge, known_ids: set[str]) -> list[Item]:
         max_pages = int(self.opt("max_pages", 5))
-        attempts = int(self.opt("list_retries", 2)) + 1
-        delay_s = float(self.opt("list_retry_delay_s", 15))
         items: list[Item] = []
-        seen: set[str] = set()
-
+        # --force 不使用增量进度，但可能排入新头条。旧头条上的缺口也要能找回。
+        self._entry_gaps: dict[str, dict | None] = {}
+        for item in self.previous_items:
+            if item.id not in known_ids or item.extra.get("kind") != "notification":
+                continue
+            entry = item.extra.get("entry")
+            if entry in ALL_ENTRIES and item.extra.get("scan_gap"):
+                self._entry_gaps.setdefault(entry, _saved_gap(item.extra["scan_gap"], entry))
+            overflow = item.extra.get("pending_entries")
+            if isinstance(overflow, dict):
+                for key in ALL_ENTRIES:
+                    if key in overflow:
+                        self._entry_gaps.setdefault(key, _saved_gap(overflow[key], key))
         entries = self.entries
         first = self._first_pages(bridge, entries) if max_pages > 0 else {}
+        failure = None
         for entry in entries:
-            cursor: dict | None = None
-            for page in range(1, max_pages + 1):
-                result = first.pop(entry, None) or retry_call(
-                    lambda e=entry, c=cursor, p=page: self._fetch_page(bridge, e, c, p),
-                    attempts=attempts, delay_s=delay_s,
-                    label=f"B 站消息（{_entry_label(entry)}）第 {page} 页",
-                )
-                raw_items = result.get("items") or []
-                if not raw_items:
-                    break
-
-                page_ids = {
-                    self._item_id(o) for o in raw_items if o.get("id")
-                }
-                for o in raw_items:
-                    item_id = self._item_id(o)
-                    if not o.get("id") or item_id in seen:
-                        continue
-                    seen.add(item_id)
-                    items.append(self._to_item(o))
-
-                if known_ids and page_ids and page_ids <= known_ids:
-                    break
-                if result.get("is_end"):
-                    break
-                cursor = result.get("cursor")
-                if not cursor or not cursor.get("id"):
-                    break
-
+            # 分类独立。中途失败的分类连首页一起留待下轮重试，否则下轮
+            # 会因「首页都已知」提前停止，永久跳过本轮出错的后续页。
+            try:
+                items.extend(self._fetch_entry(bridge, entry, known_ids, max_pages, first.get(entry)))
+            except StopRequested:
+                raise
+            except (RuntimeError, OSError) as exc:
+                failure = exc
+                print(f"    [B 站消息] {_entry_label(entry)} 抓取失败，下轮重试：{exc}",
+                      file=sys.stderr)
+        if failure is not None and not items:
+            raise failure
         return items
+
+    def postprocess(self, items: list[Item], bridge: Bridge) -> list[Item]:
+        # 旧头条可能被删了，或者最新一条与它同秒。合并排序后，确保每类只有
+        # 目前排第一的通知持有进度。抓取失败的分类沿用旧状态，不碰其他条目。
+        gaps = dict(getattr(self, "_entry_gaps", {}))
+        if gaps:
+            first = None
+            for item in items:
+                entry = item.extra.get("entry")
+                if item.extra.get("kind") != "notification" or entry not in ALL_ENTRIES:
+                    continue
+                first = first or item
+                item.extra.pop("scan_gap", None)
+                item.extra.pop("pending_entries", None)
+                if gap := gaps.pop(entry, None):
+                    item.extra["scan_gap"] = gap
+            # 另一个分类突发时，较早的分类可能整个滚出 history。把它尚未
+            # 完成的进度暂挂在第一条通知上，不挤占订阅窗口或改变 RSS。
+            overflow = {key: value for key, value in gaps.items() if value}
+            if overflow and first:
+                first.extra["pending_entries"] = overflow
+        return super().postprocess(items, bridge)
+
+    def _collect_page(self, result: dict, items: dict[str, Item], known_ids: set[str],
+                      history: dict[str, Item], gap: dict | None) -> tuple[bool, bool, bool]:
+        """取本页首次出现的消息，返回是否遇到已知记录、整页已知、到达旧边界。"""
+        # 赞的 latest 独立于 total 游标，常常每一页都带一遍。只让 total
+        # 参与分页判断，但同 ID 仍保留第一次读到的最新人数。
+        rows = result["items"]
+        latest_count = result.get("latest_count", 0)
+        if (not isinstance(rows, list) or type(latest_count) is not int
+                or not 0 <= latest_count <= len(rows)):
+            raise RuntimeError("消息列表格式不正确")
+        page_ids = {self._item_id(row) for row in rows[latest_count:]
+                    if isinstance(row, dict) and row.get("id")} - items.keys()
+        overlap = set()
+        reached = False
+        for row in rows:
+            if not isinstance(row, dict) or not row.get("id"):
+                continue
+            item_id = self._item_id(row)
+            if item_id in items:
+                continue
+            item = self._to_item(row)
+            if item_id in page_ids:
+                if gap:
+                    # 旧边界可能已经滚出 history。补查不把更早的历史重新发布。
+                    stamp = _timestamp(item)
+                    if reached or 0 < stamp < gap["until"]:
+                        reached = True
+                        continue
+                    if item_id == gap["until_id"] and (not gap["until"] or stamp <= gap["until"]):
+                        reached = True
+                        if item_id not in known_ids:
+                            continue
+                # 同一个合并赞可能再次被顶上来，只有时间也一致才算接上旧数据。
+                old = history.get(item_id)
+                if item_id in known_ids and (not old or old.published == item.published):
+                    overlap.add(item_id)
+            items[item_id] = item
+        return bool(overlap), bool(overlap) and page_ids == overlap, reached
+
+    def _fetch_entry(self, bridge: Bridge, entry: str, known_ids: set[str],
+                     max_pages: int, first: dict | None) -> list[Item]:
+        attempts = max(1, int(self.opt("list_retries", 2)) + 1)
+        delay_s = max(0.0, float(self.opt("list_retry_delay_s", 15)))
+        history = {i.id: i for i in self.previous_items
+                   if i.id in known_ids and i.id.startswith(f"bilibili-notif:{entry}:")
+                   and i.extra.get("kind", "notification") == "notification"}
+        head = next(iter(history.values()), None)
+        gap = self._entry_gaps.get(entry)
+        if gap and gap["recent_id"] and gap["recent_id"] not in known_ids:
+            # 同秒消息或另一类的大批消息可能挤出最新 ID，仍用它接续上轮首页。
+            known_ids = known_ids | {gap["recent_id"]}
+        pending = gap
+        resume = gap["cursor"] if gap else None
+        backfill = connected = False
+        fallback = None
+        items: dict[str, Item] = {}
+        cursors: set[tuple[str, int]] = set()
+        cursor = None
+        for page in range(1, max_pages + 1):
+            result = first or self.retry(
+                lambda c=cursor, p=page: self._fetch_page(bridge, entry, c, p),
+                attempts=attempts, delay_s=delay_s,
+                label=f"B 站消息（{_entry_label(entry)}）第 {page} 页",
+            )
+            first = None
+            raw_items = result.get("items") or []
+            if not raw_items:
+                if backfill and fallback and cursor == resume and not result.get("is_end"):
+                    # 已存游标失效。保留当前首页，下轮从首页返回的有效游标重新接续。
+                    pending = dict(gap, cursor=fallback)
+                elif result.get("is_end"):
+                    pending = None
+                elif result.get("invalid_cursor"):
+                    raise RuntimeError("消息接口拒绝了本轮翻页游标")
+                elif head and not connected and cursor and result.get("cursor"):
+                    raise RuntimeError("消息列表中间出现空页，尚未接上历史消息")
+                break
+
+            overlap, all_known, reached = self._collect_page(result, items, known_ids, history, gap)
+            if reached or result.get("is_end"):
+                pending = None
+                break
+            if not gap and all_known:
+                break
+            connected |= overlap
+            next_cursor = _cursor(result.get("cursor"))
+            if not next_cursor:
+                if not result.get("cursor"):
+                    pending = None
+                elif head and not connected:
+                    raise RuntimeError("翻页游标无效，尚未接上历史消息")
+                break
+            if gap and not backfill and connected:
+                # 先抓最新消息。已接上本地近期记录后，再用剩余页数补查旧缺口。
+                if page == max_pages:
+                    break
+                backfill = True
+                if resume and resume != cursor and resume["time"] <= next_cursor["time"]:
+                    fallback, next_cursor = next_cursor, resume
+            marker = next_cursor["id"], next_cursor["time"]
+            if marker in cursors or (cursor and next_cursor["time"] > cursor["time"]):
+                if fallback and cursor == resume:
+                    pending = dict(gap, cursor=fallback)
+                elif head and not connected:
+                    raise RuntimeError("翻页游标未前进，尚未接上历史消息")
+                break
+            if page == max_pages:
+                # 无历史、强刷和只允许首页时不主动扩展窗口。连续出现大批消息
+                # 时先补最近的断点，保留最初边界，经过中间已知的页也继续向前。
+                if gap and (backfill or not connected):
+                    pending = dict(gap, cursor=next_cursor)
+                elif head and max_pages > 1 and not connected:
+                    pending = {"cursor": next_cursor, "until": _timestamp(head), "until_id": head.id}
+                break
+            cursors.add(marker)
+            cursor = next_cursor
+        if pending or gap:
+            if items:
+                if pending:
+                    pending = dict(pending, recent_id=next(iter(items)))
+                next(iter(items.values())).extra["scan_gap"] = pending
+            self._entry_gaps[entry] = pending
+        return list(items.values())
 
     def _fetch_page(self, bridge: Bridge, entry: str, cursor: dict | None,
                     page: int) -> dict:
@@ -366,6 +543,8 @@ class BilibiliNotifyProvider(Provider):
             result = self._evaluate_list(bridge, code)
             if result and result.get("ok"):
                 return result
+            if cursor and result and result.get("code") == -400:
+                return {"invalid_cursor": True}
             if result and result.get("not_on_page") and attempt == 0:
                 print(f"    [标签页] {result.get('error')}，切回消息中心后重试",
                       file=sys.stderr)
@@ -381,14 +560,12 @@ class BilibiliNotifyProvider(Provider):
         return f"bilibili-notif:{o.get('kind', '')}:{o.get('id', '')}"
 
     def _to_item(self, o: dict) -> Item:
-        ts = int(o.get("ts") or 0)
-        published = datetime.fromtimestamp(ts) if ts else None
         return Item(
             id=self._item_id(o),
             title=_title(o),
             link=_link(o),
             author=_actors(o),
-            published=published,
+            published=_published(o.get("ts")),
             content=_content_html(o),
             extra={
                 "kind": "notification",

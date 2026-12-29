@@ -24,10 +24,10 @@ import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from ..bridge import Bridge
-from ..models import Item
+from ..bridge import Bridge, StopRequested
+from ..models import Item, sort_key
 from . import register
-from .base import Provider, retry_call
+from .base import Provider
 
 LIST_URL = "http://api.m.mi.com/v1/home/product_channel_get_list"
 PRODUCT_URL = "https://www.mi.com/item/{product_id}"
@@ -93,24 +93,21 @@ def _date_of(raw: str) -> datetime | None:
 
 
 def _published(raw, fallback: datetime | None = None) -> datetime | None:
-    """`start_time` 是上新当天 0 点的 unix 时间戳（秒）。"""
-    try:
-        ts = int(raw)
-    except (TypeError, ValueError):
-        return fallback
-    if ts <= 0:
-        return fallback
-    try:
-        return datetime.fromtimestamp(ts, TZ)
-    except (OSError, OverflowError):
-        return fallback
+    """上新时间不可用时退回日期桶的日期。"""
+    return _datetime_of(raw) or fallback
+
+
+def _history_key(item: Item) -> float:
+    if item.published is None:
+        return item.extra.get("xiaomi_seen_at", float("-inf"))
+    return sort_key(item)
 
 
 def _datetime_of(raw) -> datetime | None:
-    """众筹接口的时间和上新日历不一样：可能给秒，也可能给毫秒。"""
+    """兼容秒和毫秒，单个无效时间不影响整页其他商品。"""
     try:
         ts = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if ts <= 0:
         return None
@@ -160,6 +157,21 @@ class XiaomiShopProvider(Provider):
         # 直连接口，不需要切标签页。
         return None
 
+    def trim_history(self, items: list[Item], limit: int) -> list[Item]:
+        # 已满的窗口会把没有上架时间的新品直接裁掉，每轮都当成新商品重抓。
+        # 只用首次发现时间参与排序，保留空 pubDate，待日期桶补齐后按真实日期排。
+        now = time.time()
+        undated = False
+        for item in items:
+            if item.published is None:
+                item.extra.setdefault("xiaomi_seen_at", now)
+                undated = True
+            else:
+                item.extra.pop("xiaomi_seen_at", None)
+        if undated:
+            items.sort(key=_history_key, reverse=True)
+        return items[:limit]
+
     def _request(self, page: int) -> dict:
         body = urllib.parse.urlencode({
             "timestamp_mishop_client": int(time.time() * 1000),
@@ -178,32 +190,35 @@ class XiaomiShopProvider(Provider):
 
     def _parse(self, data: dict) -> list[Item]:
         """把一页里的「未来新品 + 日期桶」压成 Item，按 product_id 去重。"""
-        raw_items: list[tuple[dict, datetime | None]] = []
+        products: dict[str, tuple[dict, datetime | None]] = {}
 
-        # new_list 是最新 20 个新品，和日期桶有重叠；先收它，日期桶再覆盖一遍
-        # start_time 也无所谓 —— 后面按 product_id 去重。
-        for it in data.get("new_list") or []:
-            raw_items.append((it, None))
+        def collect(rows, day=None):
+            for it in rows or []:
+                if not isinstance(it, dict):
+                    continue
+                pid = str(it.get("product_id") or "").strip()
+                if not pid:
+                    continue
+                # 新品列表优先，缺失的时间仍能从日期桶补齐，生成 HTML 时也有上架日期。
+                if pid not in products:
+                    products[pid] = it, day
+                elif products[pid][1] is None:
+                    products[pid] = products[pid][0], _published(it.get("start_time"), day)
+
+        collect(data.get("new_list"))
         for bucket in data.get("history_date_list") or []:
-            day = _date_of(bucket.get("date"))
-            for it in bucket.get("product_list") or []:
-                raw_items.append((it, day))
-
-        items: list[Item] = []
-        seen: set[str] = set()
-        for it, day in raw_items:
-            pid = str(it.get("product_id") or "").strip()
-            if not pid or pid in seen:
-                continue
-            seen.add(pid)
-            items.append(self._to_item(pid, it, day))
-        return items
+            if isinstance(bucket, dict):
+                collect(bucket.get("product_list"), _date_of(bucket.get("date")))
+        return [self._to_item(pid, it, day) for pid, (it, day) in products.items()]
 
     def _to_item(self, pid: str, it: dict, day: datetime | None) -> Item:
         name = str(it.get("product_name") or "").strip() or f"新品 {pid}"
         link = PRODUCT_URL.format(product_id=pid)
         published = _published(it.get("start_time"), day)
-        tags = [str(t).strip() for t in (it.get("custom_tag") or []) if str(t).strip()]
+        tags = it.get("custom_tag") or []
+        if not isinstance(tags, list):
+            tags = [tags]
+        tags = [str(t).strip() for t in tags if t and str(t).strip()]
 
         price = str(it.get("price") or "").strip()
         market = str(it.get("market_price") or "").strip()
@@ -279,7 +294,7 @@ class XiaomiShopProvider(Provider):
 
     def _crowd_items(self) -> list[Item]:
         """众筹好物（开售）+ 众筹新品（预约）。"""
-        page = retry_call(
+        page = self.retry(
             self._crowd_page,
             attempts=3,
             delay_s=5.0,
@@ -288,40 +303,52 @@ class XiaomiShopProvider(Provider):
         goods_q: list[dict] = []
         reserve_q: list[dict] = []
         for floor in page.get("floors") or []:
-            queries = floor.get("query_list") or []
+            if not isinstance(floor, dict):
+                continue
+            queries = [q for q in floor.get("query_list") or [] if isinstance(q, dict)]
             if floor.get("module_key") == "mishop_crowd_list":
                 goods_q += queries
             elif floor.get("module_key") == "mishop_crowd_reserve":
                 reserve_q += queries
 
         items: list[Item] = []
-        if goods_q:
-            for res in retry_call(
-                lambda: self._crowd_batch(goods_q),
-                attempts=3,
-                delay_s=5.0,
-                label="小米众筹好物",
-            ):
-                for entry in res.get("list") or []:
-                    item = self._crowd_item(entry)
+        # 两个栏目请求相互独立，某一个失败时保留另一个的结果。
+        failure = None
+        for queries, key, parse, label in (
+            (goods_q, "list", self._crowd_item, "小米众筹好物"),
+            (reserve_q, "components", self._crowd_reserve_item, "小米众筹预约"),
+        ):
+            if not queries:
+                continue
+            try:
+                rows = self.retry(
+                    lambda q=queries: self._crowd_batch(q),
+                    attempts=3,
+                    delay_s=5.0,
+                    label=label,
+                )
+            except StopRequested:
+                raise
+            except Exception as e:
+                print(f"    [xiaomi] {label}失败：{e}", file=sys.stderr)
+                failure = e
+                continue
+            for res in rows:
+                if not isinstance(res, dict):
+                    continue
+                for entry in res.get(key) or []:
+                    item = parse(entry) if isinstance(entry, dict) else None
                     if item is not None:
                         items.append(item)
-        if reserve_q:
-            for res in retry_call(
-                lambda: self._crowd_batch(reserve_q),
-                attempts=3,
-                delay_s=5.0,
-                label="小米众筹预约",
-            ):
-                for comp in res.get("components") or []:
-                    item = self._crowd_reserve_item(comp)
-                    if item is not None:
-                        items.append(item)
+        if failure and not items:
+            raise failure
         return items
 
     def _crowd_item(self, entry: dict) -> Item | None:
         goods = entry.get("goodsInfo") or {}
         project = entry.get("projectInfo") or {}
+        if not isinstance(goods, dict) or not isinstance(project, dict):
+            return None
         project_id = str(project.get("projectId") or "").strip()
         if not project_id:
             return None
@@ -388,6 +415,8 @@ class XiaomiShopProvider(Provider):
 
     def _crowd_reserve_item(self, comp: dict) -> Item | None:
         goods = comp.get("goodsInfo") or {}
+        if not isinstance(goods, dict):
+            return None
         act_id = str(comp.get("actId") or "").strip()
         if not act_id:
             return None
@@ -402,7 +431,7 @@ class XiaomiShopProvider(Provider):
 
         try:
             reserved = int(comp.get("reservedNumber") or 0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             reserved = 0
 
         short = str(goods.get("shortTitle") or "").strip()
@@ -448,26 +477,63 @@ class XiaomiShopProvider(Provider):
             },
         )
 
+    def _past_window(self, data: dict, items: list[Item], known_ids: set[str]) -> bool:
+        """首屏已经包含完整窗口，且多出的商品只来自更早的日期桶。"""
+        limit = self.common.get("history")
+        if not limit or len(self.previous_items) < limit or len(items) < limit:
+            return False
+        if not known_ids.issubset(i.id for i in items):
+            return False
+        oldest = min(self.previous_items, key=_history_key)
+        if oldest.published is None or oldest.published.tzinfo is None:
+            return False
+        cutoff = oldest.published.astimezone(TZ).date()
+        # 置顶新品不按日期排序；遇到陌生的置顶项、缺日期或乱序就正常翻页。
+        if any(not isinstance(row, dict) or f"mi:{row.get('product_id')}" not in known_ids
+               for row in data.get("new_list") or []):
+            return False
+        last_day = None
+        found_edge = False
+        for bucket in data.get("history_date_list") or []:
+            day = _date_of(bucket.get("date")) if isinstance(bucket, dict) else None
+            if day is None or (last_day and day >= last_day):
+                return False
+            last_day = day
+            if day.date() >= cutoff:
+                ids = {f"mi:{row.get('product_id')}" for row in bucket.get("product_list") or []
+                       if isinstance(row, dict)}
+                if not ids or not ids.issubset(known_ids):
+                    return False
+                if day.date() == cutoff:
+                    found_edge = oldest.id in ids
+        return found_edge and all(
+            i.id in known_ids or (i.published is not None and i.published.date() < cutoff)
+            for i in items
+        )
+
     def fetch(self, bridge: Bridge | None, known_ids: set[str]) -> list[Item]:
-        out: list[Item] = []
-        seen: set[str] = set()
+        out: dict[str, Item] = {}
+        missing_date = {i.id for i in self.previous_items if i.published is None}
 
         def collect(items: list[Item]) -> int:
             added = 0
             for item in items:
-                if item.id in seen:
-                    continue
-                seen.add(item.id)
-                if item.id in known_ids:
-                    continue
-                out.append(item)
-                added += 1
+                # 修正旧 state 或前一页缺失的日期，但不把修正计为上新或触发额外翻页。
+                if item.id in out:
+                    if out[item.id].published is None and item.published is not None:
+                        out[item.id] = item
+                elif item.id in known_ids:
+                    if item.id in missing_date and item.published is not None:
+                        out[item.id] = item
+                else:
+                    out[item.id] = item
+                    added += 1
             return added
 
         pages = 0
         calendar_new = 0
         for page in range(1, self.max_pages + 1):
-            data = retry_call(
+            data = self.retry(
                 lambda p=page: self._request(p),
                 attempts=3,
                 delay_s=5.0,
@@ -478,10 +544,12 @@ class XiaomiShopProvider(Provider):
             new_on_page = collect(page_items)
             calendar_new += new_on_page
 
-            if not page_items:
+            if not page_items or not data.get("history_date_list"):
                 break
-            # 整页都是已有记录就停：增量轮次通常第一页就结束。
             if known_ids and new_on_page == 0:
+                break
+            # 小窗口装不下整页时，仍保留本页数据供归档，不必每轮重翻更旧的日期桶。
+            if known_ids and page == 1 and self._past_window(data, page_items, known_ids):
                 break
 
         crowd_new = 0
@@ -490,6 +558,8 @@ class XiaomiShopProvider(Provider):
             try:
                 crowd_new = collect(self._crowd_items())
                 crowd_note = f"{crowd_new} 条"
+            except StopRequested:
+                raise
             except Exception as e:
                 # 众筹是加在同一份 feed 里的第二段，它挂了不该让上新日历也发不出去
                 crowd_note = f"抓取失败（{e}）"
@@ -500,4 +570,4 @@ class XiaomiShopProvider(Provider):
             f"众筹 {crowd_note}",
             file=sys.stderr,
         )
-        return out
+        return list(out.values())

@@ -1,0 +1,23 @@
+# 独立试用，不写正式 output/、state/、archive/ 和 logs/。
+# 检查配置：python3 rss.py -c config.example.yaml --check
+# 拉取首屏：python3 rss.py -c config.example.yaml news
+# 本机查看：RSS_OUTPUT_DIR="$PWD/.example-rss/output" PORT=18666 ./serve.sh
+output:
+  dir: .example-rss/output
+  state_dir: .example-rss/state
+  archive_dir: .example-rss/archive
+  log_dir: .example-rss/logs
+  base_url: http://127.0.0.1:18666
+  history: 100
+  archive: true
+  archive_rotate_mb: 100
+  notify: false
+  refresh_nnw: false
+
+feeds:
+  - id: news
+    type: ithome
+    title: IT之家
+    options:
+      max_pages: 1
+      digest_size: 0

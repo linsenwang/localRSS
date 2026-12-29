@@ -1,14 +1,35 @@
 """B 站动态与独立播放器共用的视频卡片格式。"""
 
+from __future__ import annotations
+
 import base64
 import hmac
 import json
 import re
+from ipaddress import ip_address
 from pathlib import Path
 
 BV = r"BV[A-Za-z0-9]{10}"
 
 VIDEO_URL = "https://www.bilibili.com/video/"
+
+_TAILNET_HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+ts\.net(?::([0-9]{1,5}))?")
+
+
+def valid_player_host(host: str) -> bool:
+    """播放页与可选取流节点使用统一的主机和端口规则。"""
+    match = _TAILNET_HOST.fullmatch(host)
+    return bool(match and (not match[1] or 0 < int(match[1]) <= 65535))
+
+
+def valid_player_origin(origin: str) -> bool:
+    return origin.startswith("https://") and valid_player_host(origin[8:])
+
+
+def player_clients(addresses: str) -> tuple[str, ...]:
+    """只接收非空 IP，防止误把没有客户端地址的请求当成已配置设备。"""
+    return tuple(dict.fromkeys(str(ip_address(part.strip())) for part in addresses.split(",")))
+
 
 # 对应 _content_html 的视频卡片。简介只含转义文本和 <br>，不能吃掉下一张卡片
 # 或合集的作者行。按卡片逐个处理，同一 BV 号在多个转发里出现时各有一个播放器。

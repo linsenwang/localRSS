@@ -10,16 +10,23 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+from http.client import HTTPException
 from urllib.parse import urlsplit
+from weakref import WeakValueDictionary
 
 DEFAULT_URL = "http://127.0.0.1:10086/command"
 #: 默认自动打开的浏览器（macOS 应用名），见 check_bridge
 DEFAULT_BROWSER = "Google Chrome"
 #: 开完浏览器后等扩展连上的上限（秒）
 CONNECT_TIMEOUT_S = 30
+# 探活和清理都只需和本地 daemon 通信，不应沿用网站抓取的 120 秒超时。
+_PROBE_TIMEOUT_S = 5
+_STARTUP_LOCKS = WeakValueDictionary()
+_STARTUP_GUARD = threading.Lock()
 
 
 def same_page(a: str, b: str) -> bool:
@@ -37,10 +44,11 @@ def _error_detail(e: urllib.error.HTTPError) -> str:
     """从 daemon 的错误响应里取出那句话（形如 {"error": {"message": …}}）。"""
     try:
         body = json.loads(e.read().decode("utf-8", "replace"))
-    except (OSError, ValueError):
+    except (OSError, HTTPException, ValueError, RecursionError):
         return f"HTTP {e.code}"
-    message = ((body or {}).get("error") or {}).get("message")
-    return str(message or f"HTTP {e.code}")
+    error = body.get("error") if isinstance(body, dict) else None
+    message = error.get("message") if isinstance(error, dict) else error
+    return message if isinstance(message, str) and message else f"HTTP {e.code}"
 
 
 class BridgeError(RuntimeError):
@@ -71,40 +79,65 @@ class Bridge:
         #: 返回 True = 该收工了（定时任务收到 SIGINT/SIGTERM 时置位）。
         #: 只在调用**开工前**检查它，这样已经发出去的调用能正常收尾，见 try_call。
         self.stop = stop
-        #: 收尾阶段（close_session）置位：这时候的调用必须发出去，不再看停止标志
-        self.cleaning = False
+        self._local = threading.local()
+
+    @property
+    def cleaning(self) -> bool:
+        """只允许执行收尾的线程忽略停止标志，不能让其他线程趁机新开标签页。"""
+        return getattr(self._local, "cleaning", False)
+
+    @cleaning.setter
+    def cleaning(self, value: bool) -> None:
+        self._local.cleaning = value
 
     # ---------- 底层调用 ----------
 
-    def try_call(self, action: str, args: dict | None = None) -> dict | None:
-        """调用失败（含浏览器侧报错）返回 None；该停手了则抛 StopRequested。"""
+    def _check_stop(self) -> None:
+        if self.stop is not None and self.stop():
+            raise StopRequested()
+
+    def try_call(self, action: str, args: dict | None = None, *,
+                 timeout: float | None = None) -> dict | None:
+        """daemon 回报 ok=false 时返回 None；通信或协议错误抛 BridgeError。"""
         # 停止信号只在**调用与调用之间**生效：已经发出去的调用必须等它回来。
         # 半路把调用丢下不管的话，浏览器那边照样会把标签页开出来，但 daemon
         # 没把它记进 session —— 之后 close_session 永远够不着，就成了手动才能
         # 关掉的残留页面（复现过程见 README「标签页清理」）。
-        if not self.cleaning and self.stop is not None and self.stop():
-            raise StopRequested()
+        if not self.cleaning:
+            self._check_stop()
         payload = json.dumps(
             {"action": action, "args": args or {}, "session": self.session}
         ).encode("utf-8")
-        req = urllib.request.Request(
-            self.url, data=payload, headers={"Content-Type": "application/json"}
-        )
+        timeout = self.timeout if timeout is None else min(self.timeout, timeout)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                body = json.loads(resp.read().decode("utf-8"))
+            req = urllib.request.Request(
+                self.url, data=payload, headers={"Content-Type": "application/json"}
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                try:
+                    body = json.load(resp)
+                except (ValueError, RecursionError) as e:
+                    raise BridgeError(f"WebBridge 返回无效 JSON: {action} —— {e}") from e
         except urllib.error.HTTPError as e:
             # daemon 用 HTTP 状态码表达错误，body 里仍是 {"ok": false, "error": {…}}
             # （比如 session 里一个标签页都还没有时，evaluate 回的就是 502，说的是
             # 「has no tab — navigate or find_tab first」）。当成「连不上 daemon」
             # 会把人带偏，所以把 body 里那句话取出来。
-            raise BridgeError(f"WebBridge 调用失败: {action} —— {_error_detail(e)}") from e
-        except (urllib.error.URLError, OSError, json.JSONDecodeError) as e:
+            with e:
+                detail = _error_detail(e)
+            raise BridgeError(f"WebBridge 调用失败: {action} —— {detail}") from e
+        except (OSError, HTTPException, ValueError) as e:
             raise BridgeError(f"无法连接 WebBridge daemon ({self.url}): {e}") from e
 
-        if not body.get("ok"):
+        # find_tab 的 None 会触发新开标签页，不能把损坏的响应当作「没找到」。
+        if not isinstance(body, dict) or not isinstance(body.get("ok"), bool):
+            raise BridgeError(f"WebBridge 返回格式异常: {action}")
+        if not body["ok"]:
             return None
-        return body.get("data") or {}
+        data = body.get("data")
+        if data is not None and not isinstance(data, dict):
+            raise BridgeError(f"WebBridge 返回 data 格式异常: {action}")
+        return data or {}
 
     def call(self, action: str, args: dict | None = None) -> dict:
         data = self.try_call(action, args)
@@ -114,20 +147,36 @@ class Bridge:
 
     # ---------- 常用动作 ----------
 
-    def ping(self) -> bool:
+    def _try_list_tabs(self, timeout: float = _PROBE_TIMEOUT_S) -> list[dict] | None:
+        """区分空 session 和读取失败，避免回读时误报清理成功。"""
+        data = self.try_call("list_tabs", timeout=timeout)
+        if data is None:
+            return None
+        tabs = data.get("tabs")
+        if tabs is None:
+            return []
+        if not isinstance(tabs, list) or not all(isinstance(tab, dict) for tab in tabs):
+            raise BridgeError("WebBridge 返回的标签页列表格式异常")
+        return tabs
+
+    def ping(self, *, timeout: float = _PROBE_TIMEOUT_S) -> bool:
         """daemon 可用**且**扩展连着。"""
         try:
-            return self.try_call("list_tabs") is not None
+            return self._try_list_tabs(timeout) is not None
         except BridgeError:
             return False
 
-    def daemon_status(self) -> dict | None:
+    def daemon_status(self, *, timeout: float = _PROBE_TIMEOUT_S) -> dict | None:
         """daemon 的 /status（含 extension_connected）；连不上或不是这个 daemon 时返回 None。"""
         url = self.url.rsplit("/", 1)[0] + "/status"
         try:
-            with urllib.request.urlopen(url, timeout=5) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except (urllib.error.URLError, OSError, ValueError):
+            with urllib.request.urlopen(url, timeout=min(self.timeout, timeout)) as resp:
+                data = json.load(resp)
+                return data if isinstance(data, dict) else None
+        except urllib.error.HTTPError as e:
+            e.close()
+            return None
+        except (OSError, HTTPException, ValueError, RecursionError):
             return None
 
     def open_browser(self, app: str) -> bool:
@@ -139,7 +188,8 @@ class Bridge:
         """
         try:
             proc = subprocess.run(
-                ["open", "-g", "-a", app], capture_output=True, text=True, timeout=30
+                ["open", "-g", "-a", app], capture_output=True, text=True, errors="replace",
+                stdin=subprocess.DEVNULL, timeout=30,
             )
         except (OSError, subprocess.SubprocessError) as e:
             print(f"打开浏览器 {app!r} 失败：{e}", file=sys.stderr)
@@ -186,7 +236,7 @@ class Bridge:
 
     def session_tabs(self) -> list[dict]:
         """本 session 登记着的标签页；还没开过就是空列表。"""
-        return list((self.try_call("list_tabs") or {}).get("tabs") or [])
+        return self._try_list_tabs() or []
 
     def current_page(self) -> dict:
         """当前标签页的 location（href + hostname）。
@@ -201,20 +251,22 @@ class Bridge:
 
     def fetch_json(self, url: str, timeout_ms: int = 45000) -> dict:
         """在页面里 fetch 一个 JSON 接口（带 cookie）。"""
-        safe = url.replace("\\", "\\\\").replace("'", "\\'")
+        # fetch 只等响应头。读取正文同样可能卡住，失败路径也要回收定时器。
         code = f"""
         (async () => {{
+            let timer;
             try {{
                 const controller = new AbortController();
-                const timer = setTimeout(() => controller.abort(), {timeout_ms});
-                const r = await fetch('{safe}', {{ credentials: 'include', signal: controller.signal }});
-                clearTimeout(timer);
+                timer = setTimeout(() => controller.abort(), {int(timeout_ms)});
+                const r = await fetch({json.dumps(url)}, {{ credentials: 'include', signal: controller.signal }});
                 const text = await r.text();
                 let body = null;
                 try {{ body = JSON.parse(text); }} catch (e) {{ body = null; }}
                 return {{ ok: r.ok, status: r.status, body: body, text: body ? '' : text.slice(0, 300) }};
             }} catch (e) {{
                 return {{ ok: false, error: String(e) }};
+            }} finally {{
+                clearTimeout(timer);
             }}
         }})()
         """
@@ -233,40 +285,64 @@ class Bridge:
             那次调用可能才刚落进 session。注意 daemon 这个接口看不见**没记进
             session 的孤儿标签页**，那种只能手动关。
         """
-        self.cleaning = True
         closed = 0
         left: list[dict] = []
-        for attempt in range(1, verify_attempts + 1):
-            try:
-                data = self.try_call("close_session")
-                closed += int((data or {}).get("closed") or 0)
-                left = list((self.try_call("list_tabs") or {}).get("tabs") or [])
-            except BridgeError:
-                return closed, left
-            if not left or attempt == verify_attempts:
-                break
-            time.sleep(delay_s)
+        previous = self.cleaning
+        self.cleaning = True
+        try:
+            for attempt in range(1, verify_attempts + 1):
+                data = self.try_call("close_session", timeout=_PROBE_TIMEOUT_S)
+                try:
+                    closed += int((data or {}).get("closed") or 0)
+                except (ValueError, TypeError, OverflowError):
+                    pass  # 计数异常时仍需回读并清理剩余标签页。
+                tabs = self._try_list_tabs()
+                if tabs is None:
+                    break
+                left = tabs
+                if not left or attempt == verify_attempts:
+                    break
+                time.sleep(delay_s)
+        except BridgeError:
+            pass
+        finally:
+            self.cleaning = previous
         return closed, left
+
+
+def _wait_for(bridge: Bridge, probe, timeout_s: float, interval_s: float) -> bool:
+    """第一次立即探测。后续请求及轮询间隔均以剩余时间为限。"""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        bridge._check_stop()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        ready = probe(timeout=min(_PROBE_TIMEOUT_S, remaining))
+        bridge._check_stop()
+        if ready:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(interval_s, remaining))
 
 
 def _start_daemon(bridge: Bridge, binary: str) -> None:
     """仅 run.sh 提供启动命令。子进程不能继承刷新锁或输出管道。"""
     print("WebBridge daemon 未运行，正在启动...", file=sys.stderr)
     try:
-        subprocess.run([binary, "start"], close_fds=True, timeout=15,
+        subprocess.run([binary, "start"], close_fds=True, timeout=15, stdin=subprocess.DEVNULL,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise BridgeError(f"启动 WebBridge daemon 失败：{e}") from e
 
     # 同时有其他程序启动 daemon 时，start 可能非零，以实际服务状态为准。
-    deadline = time.monotonic() + 15
-    while time.monotonic() < deadline:
-        if bridge.stop and bridge.stop():
-            raise StopRequested()
-        if bridge.daemon_status() is not None:
-            return
-        time.sleep(0.25)
-    raise BridgeError(f"启动后仍连不上 WebBridge daemon ({bridge.url})")
+    def running(timeout: float) -> bool:
+        return bridge.daemon_status(timeout=timeout) is not None
+
+    if not _wait_for(bridge, running, 15, 0.25):
+        raise BridgeError(f"启动后仍连不上 WebBridge daemon ({bridge.url})")
 
 
 def check_bridge(bridge: Bridge) -> None:
@@ -277,33 +353,48 @@ def check_bridge(bridge: Bridge) -> None:
     都会回 "no extension connected" —— 定时任务最容易踩这个，没人手动开窗口的话
     那一轮就白跑了。所以这里补一步：打开窗口，再等扩展自己连回来。
     """
+    # 同一 daemon 只允许一个 session 做启动/开窗口。不同地址和实际抓取互不等待。
+    with _STARTUP_GUARD:
+        lock = _STARTUP_LOCKS.setdefault(bridge.url, threading.Lock())
+    while not lock.acquire(timeout=0.1):
+        bridge._check_stop()
+    try:
+        _ensure_ready(bridge)
+    finally:
+        lock.release()
+
+
+def _ensure_ready(bridge: Bridge) -> None:
     if bridge.ping():
         return
 
-    running = bridge.daemon_status() is not None
+    bridge._check_stop()
+    status = bridge.daemon_status()
+    bridge._check_stop()
     binary = os.environ.get("LOCAL_RSS_WEBBRIDGE_BIN")
-    if not running and binary:
+    if status is None and binary:
         _start_daemon(bridge, binary)
         if bridge.ping():
             return
-    elif not running:
+    elif status is None:
         raise BridgeError(
             f"连不上 Kimi WebBridge daemon ({bridge.url})。请先启动它：\n"
             "  ~/.kimi-webbridge/bin/kimi-webbridge start\n"
             "详情见 https://www.kimi.com/products/kimi-webbridge"
         )
+    elif status.get("extension_connected") is True and bridge.ping():
+        # 首次探测可能只是一次超时，或扩展恰好已经重新连上。
+        return
 
     # daemon 在，那就是扩展没连上：多半是浏览器没窗口
     hint = "浏览器扩展未连接"
     if bridge.browser:
+        bridge._check_stop()
         print(f"浏览器扩展未连接，打开 {bridge.browser} ...", file=sys.stderr)
         if bridge.open_browser(bridge.browser):
-            deadline = time.monotonic() + CONNECT_TIMEOUT_S
-            while time.monotonic() < deadline:
-                time.sleep(1)
-                if bridge.ping():
-                    print("浏览器扩展已连接，继续。", file=sys.stderr)
-                    return
+            if _wait_for(bridge, bridge.ping, CONNECT_TIMEOUT_S, 1):
+                print("浏览器扩展已连接，继续。", file=sys.stderr)
+                return
             hint = f"打开 {bridge.browser} 后等了 {CONNECT_TIMEOUT_S} 秒，扩展仍未连接"
         else:
             hint = f"打开 {bridge.browser} 失败"

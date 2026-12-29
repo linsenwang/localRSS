@@ -29,11 +29,12 @@ from pathlib import Path
 from ..bridge import Bridge
 from ..models import Item, sort_key
 from . import register
-from .base import Provider, plain_text, retry_call
+from .base import Provider, plain_text
 
 BASE = "https://www.ithome.com"
 LIST_URL = f"{BASE}/blog/"
 MORE_URL = f"{BASE}/category/blogpage?page={{page}}&ot={{ot}}"
+CST = timezone(timedelta(hours=8))
 
 UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -50,7 +51,7 @@ DEFAULT_AD_HOSTS = ("lapin.ithome.com",)
 DEFAULT_BLOCK_KEYWORDS = ("追觅", "云鲸")
 
 _RE_LIST = re.compile(r'<ul class="bl">(.*?)</ul>', re.S)
-_RE_LI = re.compile(r"<li>(.*?)</li>", re.S)
+_RE_LI = re.compile(r"<li\b[^>]*>.*?</li>", re.S | re.I)
 _RE_TITLE_A = re.compile(r'<a\b(?=[^>]*\bclass="title")[^>]*>(.*?)</a>', re.S)
 _RE_ATTR = re.compile(r'\b(href|title|data-original|src)="([^"]*)"', re.I)
 _RE_OT = re.compile(r'data-ot="([^"]+)"')
@@ -83,21 +84,24 @@ def _attrs(tag: str) -> dict[str, str]:
 
 
 def _parse_time(raw: str) -> datetime | None:
-    """`data-ot` 是 ISO 时间，小数秒有 7 位；Python 只稳定支持到 6 位。"""
+    """兼容毫秒游标和 7 位小数的 ISO 时间，未注明时区时按北京时间解释。"""
     raw = (raw or "").strip()
     if not raw:
         return None
-    raw = re.sub(r"(\.\d{6})\d+", r"\1", raw)
     try:
-        return datetime.fromisoformat(raw)
-    except ValueError:
+        if len(raw) == 13 and raw.isdigit():
+            return datetime.fromtimestamp(int(raw) / 1000, CST)
+        dt = datetime.fromisoformat(re.sub(r"(\.\d{6})\d+", r"\1", raw))
+        return dt if dt.tzinfo else dt.replace(tzinfo=CST)
+    except (ValueError, OverflowError, OSError):
         return None
 
 
 def _url_id(link: str, fallback: str = "") -> str:
-    m = re.search(r"/(\d+)\.htm", link or "")
+    # /0/900/123.htm 和 /0/901/123.htm 是不同文章，只取最后三位会复用合集 GUID。
+    m = re.search(r"/(?:0/(\d+)/)?(\d+)\.htm", link or "")
     if m:
-        return m.group(1)
+        return "-".join(part for part in m.groups() if part)
     return re.sub(r"\W+", "", link or fallback)[-40:]
 
 
@@ -118,7 +122,7 @@ def _digest_entry_html(item: Item) -> str:
     when = item.published.strftime("%m-%d %H:%M") if item.published else ""
     title = html.escape(item.title or "(无标题)", quote=True)
     link = html.escape(_abs_url(item.link), quote=True)
-    summary = _squash(item.extra.get("summary") or "")
+    summary = item.extra.get("summary") or ""
     text = f'<a href="{link}"><strong>{title}</strong></a>'
     meta = when
     if summary:
@@ -158,6 +162,7 @@ def _build_digest(batch: list[Item]) -> Item:
     newest = batch[-1]
     for i in batch:
         i.extra["digest_member"] = True
+        i.extra.pop("held", None)
     return Item(
         id=f"ithome:digest:{_url_id(batch[0].link, batch[0].id)}",
         title=_digest_title(batch),
@@ -180,11 +185,24 @@ def _digested_ids(items: list[Item]) -> set[str]:
     return out
 
 
-def _age_hours(dt: datetime | None) -> float:
-    if dt is None:
-        return 0.0
-    now = datetime.now(dt.tzinfo) if dt.tzinfo else datetime.now()
-    return (now - dt).total_seconds() / 3600
+def _history_key(item: Item) -> float:
+    if item.published is None:
+        return item.extra.get("ithome_seen_at", float("-inf"))
+    return sort_key(item)
+
+
+def _oldest_age_hours(pending: list[Item]) -> float:
+    """缺时间的文章按首次进入待发队列计时，避免一直挡住整批的超时发布。"""
+    now = datetime.now(CST).timestamp()
+    oldest = now
+    for item in pending:
+        dt = item.published
+        if dt is None:
+            since = item.extra.setdefault("ithome_seen_at", now)
+        else:
+            since = (dt if dt.tzinfo else dt.replace(tzinfo=CST)).timestamp()
+        oldest = min(oldest, since)
+    return (now - oldest) / 3600
 
 
 # ---------- 跨源去重：拿另一个 feed 的商品名在标题里找 ----------
@@ -327,8 +345,9 @@ class IthomeProvider(Provider):
         if not self.dedupe_feed or self.dedupe_days <= 0:
             return self._dedupe_products
 
-        path = Path(self.dedupe_feed).expanduser()
-        if not path.suffix:
+        configured = self.common.get("feed_paths", {}).get(self.dedupe_feed)
+        path = Path(configured or self.dedupe_feed).expanduser()
+        if not configured and not path.suffix:
             out_dir = self.common.get("output_dir")
             if out_dir:
                 path = Path(out_dir) / f"{self.dedupe_feed}.xml"
@@ -385,27 +404,28 @@ class IthomeProvider(Provider):
         items: list[Item] = []
         last_ot = ""
         for li in _RE_LI.findall(block):
-            am = _RE_TITLE_A.search(li)
-            if not am:
-                continue
-            attrs = _attrs(am.group(0))
-            link = _abs_url(attrs.get("href", ""))
-            if not link:
-                continue
-            title = _squash(attrs.get("title") or am.group(1))
-            title = title or "(无标题)"
-
             ot_m = _RE_OT.search(li)
             ot = ot_m.group(1) if ot_m else ""
             if ot:
                 last_ot = ot
+            am = _RE_TITLE_A.search(li)
+            if not am:
+                continue
+            attrs = _attrs(am.group(0))
+            raw_link = _abs_url(attrs.get("href", ""))
+            if not raw_link:
+                continue
+            link = html.unescape(raw_link)
+            title = _squash(attrs.get("title") or am.group(1))
+            title = title or "(无标题)"
+
             published = _parse_time(ot)
 
             img_m = re.search(r"<img\b[^>]*>", li, re.I)
             img_attrs = _attrs(img_m.group(0)) if img_m else {}
-            thumb = _abs_url(
+            thumb = _abs_url(html.unescape(
                 img_attrs.get("data-original") or img_attrs.get("src") or ""
-            )
+            ))
 
             summary_m = _RE_SUMMARY.search(li)
             summary = _squash(summary_m.group(1)) if summary_m else ""
@@ -427,7 +447,7 @@ class IthomeProvider(Provider):
                 content += f"<p>Tags：{html.escape('、'.join(tags))}</p>"
 
             items.append(Item(
-                id=f"ithome:{link}",
+                id=f"ithome:{raw_link}",  # 保留旧 state 使用的 ID
                 title=title,
                 link=link,
                 author="IT之家",
@@ -446,24 +466,28 @@ class IthomeProvider(Provider):
         url = MORE_URL.format(
             page=page_no, ot=urllib.parse.quote(str(ot), safe="")
         )
-        raw = retry_call(
-            lambda: self.http.post_empty(url),
-            attempts=3,
-            delay_s=5.0,
-            label="ithome 翻页",
-        )
+        raw = self.http.post_empty(url)
         try:
             payload = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as e:
             raise RuntimeError(f"翻页接口返回的不是 JSON：{e}") from e
+        # 若把接口失败当作翻到底，首屏写入 state 后，下轮不会再翻到漏掉的这一页。
+        if not payload.get("success"):
+            raise RuntimeError(f"IT之家第 {page_no} 次加载更多失败")
         content = payload.get("content") or {}
-        if not payload.get("success") or not int(content.get("count") or 0):
+        if not int(content.get("count") or 0):
             return [], ""
-        return self._parse_html(content.get("html") or "")
+        items, cursor = self._parse_html(content.get("html") or "")
+        if not items:
+            raise RuntimeError("IT之家翻页返回了文章数，但没有解析到文章")
+        return items, cursor
 
     def fetch(self, bridge: Bridge | None, known_ids: set[str]) -> list[Item]:
         out: list[Item] = []
         seen: set[str] = set()
+        if known_ids and self.digest_size:
+            # 窗口边缘的合集可能还有部分成员已滚出原始文章窗口。
+            known_ids = known_ids | _digested_ids(self.previous_items)
 
         def collect(items: list[Item]) -> int:
             added = 0
@@ -477,7 +501,7 @@ class IthomeProvider(Provider):
                 added += 1
             return added
 
-        first = retry_call(
+        first = self.retry(
             lambda: self.http.get(LIST_URL),
             attempts=3,
             delay_s=5.0,
@@ -499,7 +523,12 @@ class IthomeProvider(Provider):
             for page_no in range(1, self.max_pages):
                 if not ot:
                     break
-                items, next_ot = self._more_page(page_no, ot)
+                items, next_ot = self.retry(
+                    lambda n=page_no, cursor=ot: self._more_page(n, cursor),
+                    attempts=3,
+                    delay_s=5.0,
+                    label="ithome 翻页",
+                )
                 if not items:
                     break
                 pages += 1
@@ -516,6 +545,32 @@ class IthomeProvider(Provider):
 
     # ---------- 后处理：广告/关键词/正则/跨源去重 + 20 条合成一条 ----------
 
+    def trim_history(self, items: list[Item], limit: int) -> list[Item]:
+        # 旧 state 的本地时间没有偏移量。先和新条目统一时区，避免按 UTC 排到前面。
+        adjusted = False
+        now = datetime.now(CST).timestamp()
+        for item in items:
+            if item.published and item.published.tzinfo is None:
+                item.published = item.published.replace(tzinfo=CST)
+                adjusted = True
+            elif item.published is None and _item_is_article(item):
+                # 未注明时间的新文章不能因排序垫底直接滚出窗口，也不伪造 RSS pubDate。
+                item.extra.setdefault("ithome_seen_at", now)
+                adjusted = True
+        if adjusted:
+            items.sort(key=_history_key, reverse=True)
+        # 关闭合集时也保留窗口内文章的旧合集索引，恢复时复用原来的 GUID。
+        # 索引不占用原始文章名额。至少给一整批留位置，待攒的尾批也不能
+        # 被后来命中过滤规则的文章挤掉，否则小窗口永远攒不满。
+        raw = [i for i in items if i.extra.get("kind") != DIGEST_KIND]
+        keep = {i.id for i in raw[:max(limit, self.digest_size)]}
+        return [
+            i for i in items
+            if i.id in keep or i.extra.get("held")
+            or (i.extra.get("kind") == DIGEST_KIND
+                and not keep.isdisjoint(i.extra.get("digest_ids") or []))
+        ]
+
     def _blocked_reason(self, item: Item) -> str:
         """对应网页端那个油猴脚本：广告域名 + 指定关键词/正则 + 跨源去重。"""
         host = (urllib.parse.urlparse(_abs_url(item.link)).hostname or "").lower()
@@ -527,13 +582,15 @@ class IthomeProvider(Provider):
             if keyword.lower() in text:
                 return f"关键词「{keyword}」"
         # 以下两条只看标题（+标签）：正文里顺带提到别的产品的报道不该被误杀。
-        heading = " ".join([item.title or "", " ".join(item.extra.get("tags") or [])])
+        headings = [item.title or "", *(item.extra.get("tags") or [])]
         products = self._load_dedupe_products()
         if products:
-            norm = _norm_match(heading)
+            # 独立匹配：拼接后去空格会把标题末尾的型号和第一个英文标签连起来。
+            norm = " ".join(_norm_match(text) for text in headings)
             for key, name in products:
                 if _mentions(norm, key):
                     return f"与 {self.dedupe_feed} 重复：{name}"
+        heading = " ".join(headings)
         for regex, pattern in self.block_patterns:
             if regex.search(heading):
                 return f"标题匹配 /{pattern}/"
@@ -561,12 +618,14 @@ class IthomeProvider(Provider):
         )
 
         new: list[Item] = []
-        while len(pending) >= size:
-            batch, pending = pending[:size], pending[size:]
-            new.append(_build_digest(batch))
+        full = len(pending) // size * size
+        for start in range(0, full, size):
+            new.append(_build_digest(pending[start:start + size]))
+        pending = pending[full:]
 
         lone: list[Item] = []
-        if pending and max_age_h > 0 and _age_hours(pending[0].published) >= max_age_h:
+        age = _oldest_age_hours(pending)
+        if pending and max_age_h > 0 and age >= max_age_h:
             if len(pending) == 1:
                 pending[0].extra["digest_alone"] = True
                 lone.append(pending[0])
@@ -580,8 +639,11 @@ class IthomeProvider(Provider):
             print(f"    [合集] 合成 {len(d.extra['digest_ids'])} 条：{d.title}")
 
         if pending:
+            # 攒批期间已写入 state，以后超时单发时 cli 靠 held 识别为新增。
+            for item in pending:
+                item.extra["held"] = True
             note = f"在攒 {len(pending)}/{size} 条（还差 {size - len(pending)} 条）"
-            note += f"；最旧一条 {_age_hours(pending[0].published):.1f}h 前"
+            note += f"；最旧一条 {age:.1f}h 前"
             note += (f"，满 {max_age_h:g}h 也会照样发"
                      if max_age_h > 0 else "，不兜底（攒满才发）")
             print(f"    [合集] {note}")
@@ -609,19 +671,33 @@ class IthomeProvider(Provider):
                 kept.append(item)
         articles = kept
 
+        for dropped, _ in self.dropped_items:
+            dropped.extra.pop("held", None)
+
         if self.digest_size <= 0:
-            return articles + digests
+            # 逐条模式只展示原文。此时单发的文章也不能在重新开启合集后再发一遍。
+            members = _digested_ids(digests)
+            for item in articles:
+                if _item_is_article(item) and item.id not in members:
+                    item.extra["digest_alone"] = True
+            for digest in digests:
+                self.note_drop(digest, "逐条发布，隐藏旧合集")
+            return articles
 
         visible, new = self._apply_digest(
             articles + digests, self.digest_size, self.digest_max_age_h
         )
         # 新建的合集要写进 state（store.save(merged)），否则下一轮看不到
         # digest_ids，成员被标成 digest_member 却再也合不出合集。
-        items.extend(new)
-        return visible
+        if new:
+            items.extend(new)
+            items.sort(key=_history_key, reverse=True)
+        # 新合成的批次按由旧到新生成，输出顺序要和下轮从 state 读回时一致。
+        return sorted(visible, key=sort_key, reverse=True)
 
     def absorbed_ids(self, items: list[Item]) -> set[str]:
         """合集成员的正文已经在合集条目里了，滚出窗口时不用再单独归档。"""
-        return _digested_ids(items) | {
+        # 最后一个成员和合集同时离开窗口时，上一轮的成员表仍可阻止重复归档。
+        return _digested_ids(items) | _digested_ids(self.previous_items) | {
             i.id for i in items if i.extra.get("digest_member")
         }

@@ -20,16 +20,16 @@ import json
 import re
 import ssl
 import sys
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
-from ..bridge import Bridge
-from ..models import Item
+from ..bridge import Bridge, StopRequested
+from ..models import Item, sort_key
 from . import register
-from .base import Provider, retry_call
+from .base import Provider
 
 BASE = "https://www.latepost.com"
 NEWS_PAGE = f"{BASE}/news"
@@ -38,6 +38,9 @@ DETAIL_URL = f"{BASE}/news/dj_detail?id={{}}"
 
 #: 晚点按北京时间发稿；站点没带时区，按 +08:00 解释。
 CST = timezone(timedelta(hours=8))
+
+# OpenSSL 的 X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY。
+_MISSING_LOCAL_ISSUER = 20
 
 #: 站点对普通 urllib UA 也放行，但带上浏览器 UA 更稳。
 UA = (
@@ -59,10 +62,7 @@ _RE_TITLE = re.compile(
     r'<div class="article-header-title">(.*?)</div>', re.S
 )
 _RE_DATE = re.compile(r'<div class="article-header-date">(.*?)</div>', re.S)
-_RE_RELEASE = re.compile(r"var\s+release_time\s*=\s*'([^']+)'", re.S)
-_RE_DETAIL_DATE = re.compile(
-    r"(\d{1,2})月(\d{1,2})日(?:\s*(\d{1,2}):(\d{2}))?"
-)
+_RE_RELEASE = re.compile(r"""\brelease_time\s*=\s*['"]([^'"]+)['"]""")
 _RE_LABEL = re.compile(
     r'<(?:span|a)\b[^>]*class="[^"]*\blabel\b[^"]*"[^>]*>(.*?)</(?:span|a)>',
     re.S,
@@ -111,17 +111,24 @@ def _div_inner(page: str, marker: str) -> str:
     return ""
 
 
+def _calendar_date(year: int, month: int, day: int) -> datetime | None:
+    try:
+        return datetime(year, month, day, tzinfo=CST)
+    except ValueError:
+        return None
+
+
 def _parse_ymd(raw: str) -> datetime | None:
     """2026/10/19 这种详情页里的日期。"""
     m = re.fullmatch(r"(\d{4})[/-](\d{1,2})[/-](\d{1,2})", (raw or "").strip())
     if not m:
         return None
-    return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=CST)
+    return _calendar_date(*map(int, m.groups()))
 
 
 def _parse_list_time(raw: str, now: datetime | None = None) -> datetime | None:
     """列表里的「今天 / 昨天 / 10月29日 / 2025年09月29日」。"""
-    text = _squash(raw)
+    text = _squash(str(raw or ""))
     if not text:
         return None
     now = now or datetime.now(CST)
@@ -133,8 +140,7 @@ def _parse_list_time(raw: str, now: datetime | None = None) -> datetime | None:
 
     m = re.fullmatch(r"(\d{4})年(\d{1,2})月(\d{1,2})日", text)
     if m:
-        return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)),
-                        tzinfo=CST)
+        return _calendar_date(*map(int, m.groups()))
 
     m = re.fullmatch(r"(\d{1,2})月(\d{1,2})日", text)
     if m:
@@ -142,10 +148,12 @@ def _parse_list_time(raw: str, now: datetime | None = None) -> datetime | None:
         year = now.year
         # 列表里只有「月日」：如果这个日期比今天还晚，说明是去年发的
         # （比如 1 月看到「12月30日」）。跨年后的新文章会带「2027年01月05日」。
-        if datetime(year, month, day, tzinfo=CST) > now + timedelta(days=1):
+        # 先选年再构造日期，平年年初仍可能看到去年的 2 月 29 日。
+        tomorrow = now + timedelta(days=1)
+        if (year, month, day) > (tomorrow.year, tomorrow.month, tomorrow.day):
             year -= 1
-        return datetime(year, month, day, tzinfo=CST)
-    return None
+        return _calendar_date(year, month, day)
+    return _parse_ymd(text)
 
 
 def _parse_detail_time(page: str, fallback: datetime | None) -> datetime | None:
@@ -160,27 +168,21 @@ def _parse_detail_time(page: str, fallback: datetime | None) -> datetime | None:
         base = _parse_ymd(m.group(1)) or base
 
     header = _RE_DATE.search(page)
-    text = _squash(header.group(1)) if header else _squash(page)
-
-    m = re.search(r"(?:今天|昨天)?\s*(\d{1,2}):(\d{2})", text)
-    if m and base is not None:
-        try:
-            return base.replace(
-                hour=int(m.group(1)), minute=int(m.group(2)),
-                second=0, microsecond=0,
-            )
-        except ValueError:
-            return base
-
-    m = _RE_DETAIL_DATE.search(text)
-    if m and base is not None:
-        hour = int(m.group(3) or 0)
-        minute = int(m.group(4) or 0)
-        try:
-            return base.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        except ValueError:
-            return base
-    return base
+    if not header:
+        return base  # 正文中提到的时间不代表发稿时间
+    text = _squash(header.group(1))
+    clock = re.search(r"(?<!\d)(\d{1,2}):(\d{2})(?!\d)", text)
+    if base is None:
+        base = _parse_list_time(text[:clock.start()] if clock else text)
+    if not clock or base is None:
+        return base
+    try:
+        return base.replace(
+            hour=int(clock.group(1)), minute=int(clock.group(2)),
+            second=0, microsecond=0,
+        )
+    except ValueError:
+        return base
 
 
 def _parse_author(page: str) -> str:
@@ -220,7 +222,7 @@ def _parse_abstract(page: str) -> str:
 def _fix_img(match: re.Match) -> str:
     tag = match.group(0)
     src = _RE_SRC.search(tag)
-    url = _abs_url(src.group(1)) if src else ""
+    url = _abs_url(html.unescape(src.group(1))) if src else ""
     if not url:
         return ""
     alt = _RE_ALT.search(tag)
@@ -241,7 +243,7 @@ def _sanitize_body(raw: str) -> str:
     raw = re.sub(r'\s+on\w+="[^"]*"', "", raw, flags=re.I)
     raw = re.sub(
         r'([Hh][Rr][Ee][Ff])="(/[^"]*)"',
-        lambda m: f'{m.group(1)}="{html.escape(_abs_url(m.group(2)), quote=True)}"',
+        lambda m: f'{m.group(1)}="{html.escape(_abs_url(html.unescape(m.group(2))), quote=True)}"',
         raw,
     )
     return _RE_EMPTY_P.sub("", raw).strip()
@@ -253,13 +255,14 @@ class _Http:
     晚点现在用的是 Let's Encrypt 新一代 YR2 中间证书，根证书 ISRG Root YR
     还不在很多本机 CA 库里（macOS 自带的、Python 用的都可能是旧的），标准校验会
     报 `unable to get local issuer certificate`。这里默认 `auto`：先正常校验，
-    只有明确是证书链验不过时才退回不校验，并打一行警告 —— 只读公开新闻，
-    不涉及登录态。装了根证书（或不想看到提示）就把 tls_verify 写成 true。
+    只有本机查不到签发证书时才对这次请求退回不校验，并打一行警告。
+    显式指定 ca_file 或 tls_verify: true 时严格校验。
     """
 
     def __init__(self, timeout: int = 30, tls_verify="auto", ca_file: str = ""):
         self.timeout = timeout
         self.verify = tls_verify
+        self._auto = not ca_file and str(tls_verify).lower() == "auto"
         self._warned = False
         if tls_verify is False or str(tls_verify).lower() in ("false", "0", "no", "off"):
             self._ctx = ssl._create_unverified_context()
@@ -274,21 +277,21 @@ class _Http:
         except urllib.error.URLError as e:
             reason = getattr(e, "reason", None)
             if (
-                str(self.verify).lower() == "auto"
+                self._auto
                 and isinstance(reason, ssl.SSLCertVerificationError)
+                and getattr(reason, "verify_code", None) == _MISSING_LOCAL_ISSUER
             ):
                 if not self._warned:
                     print(
-                        "    [latepost] TLS 证书校验失败（本机 CA 库可能还没有 "
-                        "ISRG Root YR），本轮改用不校验证书直连。装好根证书后可把 "
+                        "    [latepost] 本机未找到签发证书，本次请求跳过证书校验。"
+                        "装好根证书后可把 "
                         "options.tls_verify 写成 true，或用 ca_file 指定 PEM。",
                         file=sys.stderr,
                     )
                     self._warned = True
-                self._ctx = ssl._create_unverified_context()
-                self.verify = False
+                # 下一次请求仍先校验，不能让一次缺证书掩盖后续的过期或域名错误。
                 return urllib.request.urlopen(
-                    req, timeout=self.timeout, context=self._ctx
+                    req, timeout=self.timeout, context=ssl._create_unverified_context()
                 )
             raise
 
@@ -322,8 +325,8 @@ class LatepostProvider(Provider):
         super().__init__(options, common)
         try:
             self.programa = int(self.opt("programa", 0) or 0)
-        except (TypeError, ValueError):
-            raise ValueError("latepost: options.programa 必须是 0 / 1 / 2 / 4")
+        except (TypeError, ValueError) as exc:
+            raise ValueError("latepost: options.programa 必须是 0 / 1 / 2 / 4") from exc
         if self.programa not in PROGRAMAS:
             raise ValueError(
                 "latepost: options.programa 只能是 0（全部）、1（晚点独家）、"
@@ -335,6 +338,8 @@ class LatepostProvider(Provider):
             "false", "0", "no", "off",
         )
         self.delay_s = max(0.0, float(self.opt("delay_s", 0.3)))
+        self._failed_details: list[Item] = []
+        self._summary_ids: set[str] = set()
         self.http = _Http(
             timeout=int(self.opt("timeout", 30)),
             tls_verify=self.opt("tls_verify", "auto"),
@@ -350,10 +355,59 @@ class LatepostProvider(Provider):
         # 直连站点，不需要切标签页。
         return None
 
+    def trim_history(self, items: list[Item], limit: int) -> list[Item]:
+        # 详情失败的文章也记在 state 里：下一轮首屏可能全都见过，翻不到原来那一页。
+        # 强制重抓时若已有可见正文，不能让本轮的失败把它挤掉。
+        if self._summary_ids:
+            # 请求成功但页面缺正文时，同样保留已保存的完整版本。
+            cached = {i.id: i for i in self.previous_items
+                      if i.id in self._summary_ids and i.extra.get("fulltext")}
+            for index, item in enumerate(items):
+                old = cached.get(item.id)
+                if old is not None:
+                    items[index] = replace(old, extra=old.extra.copy())
+        if self._failed_details:
+            known = {i.id for i in items}
+            failed = [i for i in self._failed_details if i.id not in known]
+            for item in failed:
+                item.extra["held"] = True
+            # 列表只标日期，同日新增的失败记录要排到旧队列前，优先释放旧文。
+            items[:0] = failed
+        if self._failed_details or self._summary_ids:
+            items.sort(key=sort_key, reverse=True)
+        # --force 时旧队列中有些文章已不在本轮列表里，仍等详情补齐再发布。
+        pending = [
+            i.id for i in items
+            if self.fulltext and i.extra.get("held") and not i.extra.get("fulltext")
+            and i.id not in self._summary_ids
+        ]
+        # 长期故障时只给一轮完整扫描的文章排队，最旧的先发摘要，避免每轮
+        # 重试请求和 state 一直增长。与详情页缺正文时一样，沿用原条目和 GUID。
+        capacity = self.limit * self.max_pages
+        self.held_ids = set(pending[:capacity])
+        if len(pending) > capacity:
+            print(f"    [latepost] 待补全文超过 {capacity} 条，"
+                  f"最旧的 {len(pending) - capacity} 条改发摘要", file=sys.stderr)
+        # 排队的文章不占已发布窗口。刚补齐的旧文即便已在窗口之外，也要留到
+        # CLI 发布一次并摘掉 held，下一轮才能正常出窗归档。
+        window = []
+        for item in items:
+            if item.id not in self.held_ids:
+                if limit:
+                    limit -= 1
+                elif not item.extra.get("held"):
+                    continue
+            window.append(item)
+        return window
+
     def postprocess(self, items: list[Item], bridge: Bridge) -> list[Item]:
+        if self.held_ids:
+            items = [i for i in items if i.id not in self.held_ids]
         # 站点正文用 <p><br></p> 撑段距，阅读器里会变成一串空行。除了抓取时
         # 清洗，存量条目也在这里过一遍 —— 改规则后不用 force 重抓全文。
         items = super().postprocess(items, bridge)
+        for dropped, _ in self.dropped_items:
+            dropped.extra.pop("held", None)
         for item in items:
             if item.content:
                 item.content = _RE_EMPTY_P.sub("", item.content).strip()
@@ -429,7 +483,7 @@ class LatepostProvider(Provider):
         if not body:
             abstract = _parse_abstract(page)
             print(
-                f"    [latepost] {item.link} 没解析到正文，先发列表摘要",
+                f"    [latepost] {item.link} 没解析到正文，保留已有全文或使用摘要",
                 file=sys.stderr,
             )
             item.content = self._summary_html("", abstract) or item.content
@@ -441,7 +495,7 @@ class LatepostProvider(Provider):
             m = _RE_IMG.search(item.content or "")
             if m:
                 src = _RE_SRC.search(m.group(0))
-                cover = src.group(1) if src else ""
+                cover = html.unescape(src.group(1)) if src else ""
             if cover:
                 body = (
                     f'<p><img src="{html.escape(cover, quote=True)}" alt=""></p>\n'
@@ -455,10 +509,11 @@ class LatepostProvider(Provider):
     def fetch(self, bridge: Bridge | None, known_ids: set[str]) -> list[Item]:
         items: list[Item] = []
         seen: set[str] = set()
-        fetched_detail = 0
+        self._failed_details.clear()
+        self._summary_ids.clear()
 
         for page in range(1, self.max_pages + 1):
-            rows = retry_call(
+            rows = self.retry(
                 lambda p=page: self._list_page(p),
                 attempts=3,
                 delay_s=5.0,
@@ -469,6 +524,8 @@ class LatepostProvider(Provider):
 
             new_on_page = 0
             for row in rows:
+                if not isinstance(row, dict):
+                    continue
                 news_id = str(row.get("id") or "").strip()
                 if not news_id or news_id in seen:
                     continue
@@ -479,25 +536,6 @@ class LatepostProvider(Provider):
                 if item is None:
                     continue
 
-                if self.fulltext:
-                    # 详情抓失败就这轮先不发；下一轮还在列表里，会再试。
-                    try:
-                        item = retry_call(
-                            lambda it=item: self._with_fulltext(it),
-                            attempts=2,
-                            delay_s=5.0,
-                            label=f"latepost 详情 {news_id}",
-                        )
-                    except Exception as e:
-                        print(
-                            f"    [latepost] 详情 {news_id} 抓取失败，本轮跳过：{e}",
-                            file=sys.stderr,
-                        )
-                        continue
-                    fetched_detail += 1
-                    if self.delay_s:
-                        time.sleep(self.delay_s)
-
                 items.append(item)
                 new_on_page += 1
 
@@ -507,9 +545,34 @@ class LatepostProvider(Provider):
             if len(rows) < self.limit:
                 break
 
-        if fetched_detail:
-            print(
-                f"    [latepost] 补了 {fetched_detail} 篇全文",
-                file=sys.stderr,
-            )
-        return items
+        if not self.fulltext:
+            return items
+
+        # 独立于列表翻页重试之前失败的详情，保持上轮快照只读。
+        items.extend(
+            replace(i, extra=i.extra.copy()) for i in self.previous_items
+            if i.id in known_ids and i.extra.get("held") and not i.extra.get("fulltext")
+        )
+        ready = []
+        for index, item in enumerate(items):
+            if index and self.delay_s:
+                self.pause(self.delay_s)
+            news_id = item.extra["news_id"]
+            try:
+                ready.append(self.retry(
+                    lambda it=item: self._with_fulltext(it),
+                    attempts=2,
+                    delay_s=5.0,
+                    label=f"latepost 详情 {news_id}",
+                ))
+            except StopRequested:
+                raise
+            except Exception as e:
+                self._failed_details.append(item)
+                print(f"    [latepost] 详情 {news_id} 抓取失败，下轮重试：{e}",
+                      file=sys.stderr)
+        if ready:
+            self._summary_ids = {i.id for i in ready if not i.extra.get("fulltext")}
+            total = len(ready) - len(self._summary_ids)
+            print(f"    [latepost] 补了 {total} 篇全文", file=sys.stderr)
+        return ready

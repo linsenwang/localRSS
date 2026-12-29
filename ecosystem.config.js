@@ -16,6 +16,8 @@ module.exports = {
       // 设为 '0'，让已有进程重新加载配置时也清除旧的 PM2 定时器。
       cron_restart: '0',
       autorestart: false,
+      // 避免把启动 PM2 的终端里的手动接管标志带进定时任务。
+      env: { LOCAL_RSS_TAKEOVER: '0' },
       // 停止时留出时间，等 WebBridge 完成当前请求并关闭本轮标签页。
       kill_timeout: 60000,
 

@@ -3,6 +3,7 @@
 import os
 import plistlib
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -55,7 +56,7 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual((self.root / "calls").read_text().splitlines(),
                          ["called 1", "called 0", "called 0"])
         self.assertEqual(self.refresh(), 3)
-        lock = self.root / "local-rss-run.lock"
+        lock = self.root / "state/.locks/refresh.lock"
         lock.write_text(f"0\n{int(time.time()) - 61}\n")
         self.assertEqual(self.refresh(), 4)
 
@@ -66,3 +67,48 @@ class ScheduleTests(unittest.TestCase):
     def test_partial_failure_still_counts_as_completed(self):
         self.assertEqual(self.refresh(status=1), 1)
         self.assertEqual(self.refresh(), 1)
+
+    def launch(self, pid, *, expected=0, custom_home=False):
+        # 直接测试 plist 里的脚本，PATH 上只有替身，没有系统安装的 pm2。
+        job = plistlib.loads((ROOT / "deploy/com.localrss.refresh.plist").read_bytes())
+        pm2 = self.root / "pm2"
+        pm2.write_text('#!/bin/bash\necho "$*" >> pm2-calls\n'
+                       'if [ "$1" = pid ]; then echo "$FAKE_PID"; fi\n')
+        pm2.chmod(0o700)
+        if not (self.root / "python3").exists():
+            (self.root / "python3").symlink_to(sys.executable)
+        env = dict(HOME=str(self.root), PATH=str(self.root), FAKE_PID=pid)
+        if custom_home:
+            env["PM2_HOME"] = str(self.root / "custom")
+        calls = self.root / "pm2-calls"
+        calls.unlink(missing_ok=True)
+        result = subprocess.run(job["ProgramArguments"], cwd=self.root, env=env,
+                                capture_output=True, text=True, timeout=4)
+        self.assertEqual(result.returncode, expected, result.stderr)
+        return calls.read_text().splitlines() if calls.exists() else []
+
+    def test_launch_skips_missing_daemon_and_stale_socket(self):
+        self.assertEqual(self.launch("0", expected=69), [])
+        (self.root / ".pm2").mkdir()
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.bind(str(self.root / ".pm2/rpc.sock"))
+        self.assertEqual(self.launch("0", expected=69), [])
+
+    def test_launch_restarts_only_single_registered_idle_process(self):
+        for custom in (False, True):
+            directory = self.root / ("custom" if custom else ".pm2")
+            directory.mkdir()
+            with socket.socket(socket.AF_UNIX) as sock:
+                sock.bind(str(directory / "rpc.sock"))
+                sock.listen(12)
+                for pid, code in [("0", 0), ("123", 0), ("", 69), ("0\n0", 1), ("bad", 1)]:
+                    with self.subTest(custom=custom, pid=pid):
+                        calls = self.launch(pid, expected=code, custom_home=custom)
+                        self.assertEqual(calls, ["pid local-rss"] + (
+                            ["restart local-rss --cron-restart 0 --silent"] if pid == "0" else []
+                        ))
+                sock.settimeout(0.1)
+                for _ in range(5):
+                    conn, _ = sock.accept()
+                    with conn:
+                        self.assertEqual(conn.recv(100), b"")

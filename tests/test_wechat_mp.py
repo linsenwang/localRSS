@@ -7,7 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
@@ -28,7 +28,7 @@ class WechatTests(unittest.TestCase):
         self.now = int(time.time()) - 120
         for folder in ("contact", "session", "message", "_webview"):
             (self.root / folder).mkdir()
-        with sqlite3.connect(self.root / "contact/contact.db") as db:
+        with closing(sqlite3.connect(self.root / "contact/contact.db")) as db, db:
             db.executescript("""
                 CREATE TABLE contact(username, nick_name, local_type);
                 CREATE TABLE biz_info(username, type, brand_info);
@@ -38,13 +38,13 @@ class WechatTests(unittest.TestCase):
                   ('gh_two',0,'?__biz=BBB=='), ('gh_off',0,'?__biz=OFF=='),
                   ('gh_svc',1,'?__biz=SVC==');
             """)
-        with sqlite3.connect(self.root / "session/session.db") as db:
+        with closing(sqlite3.connect(self.root / "session/session.db")) as db, db:
             db.executescript("""
                 CREATE TABLE Name2Id(user_name);
                 CREATE TABLE SessionTable(username,summary);
                 INSERT INTO SessionTable VALUES ('brandsessionholder','[4] 订阅甲: 今日头条');
             """)
-        with sqlite3.connect(self.root / "_webview/share.db") as db:
+        with closing(sqlite3.connect(self.root / "_webview/share.db")) as db, db:
             db.execute("CREATE TABLE share_data_table(url, real_url, share_data)")
         self.store = Store(self.root / "wechat.json")
         self.provider = mp.WechatMpProvider(
@@ -56,7 +56,7 @@ class WechatTests(unittest.TestCase):
 
     def message(self, user, url, title):
         table = "Msg_" + hashlib.md5(user.encode()).hexdigest()
-        with sqlite3.connect(self.root / "message/biz_message_0.db") as db:
+        with closing(sqlite3.connect(self.root / "message/biz_message_0.db")) as db, db:
             db.execute(f"CREATE TABLE IF NOT EXISTS {table}"
                        "(create_time, local_type, message_content, WCDB_CT_message_content)")
             xml = (f"<appmsg><item><title><![CDATA[{title}]]></title>"
@@ -66,7 +66,7 @@ class WechatTests(unittest.TestCase):
     def share(self, user, url, title, scene=90):
         data = {"userName": user, "title": title, "enterid": self.now,
                 "scene": scene, "subscene": "236"}
-        with sqlite3.connect(self.root / "_webview/share.db") as db:
+        with closing(sqlite3.connect(self.root / "_webview/share.db")) as db, db:
             db.execute("INSERT INTO share_data_table VALUES (NULL,?,?)",
                        (url + "&key=private&pass_ticket=test#rd", json.dumps(data).encode()))
 
@@ -146,7 +146,7 @@ class WechatTests(unittest.TestCase):
         self.assertEqual({(i.title, i.author) for i in items},
                          {("今日头条", "订阅甲"), ("从列表打开", "订阅乙")})
         self.assertTrue(all("key=" not in i.link and "pass_ticket=" not in i.link for i in items))
-        with sqlite3.connect(self.root / "session/session.db") as db:
+        with closing(sqlite3.connect(self.root / "session/session.db")) as db, db:
             db.execute("UPDATE SessionTable SET summary='订阅乙：另一篇'")
         self.assertEqual([i.id for i in self.refresh()], [i.id for i in items])
         self.download.assert_not_called()

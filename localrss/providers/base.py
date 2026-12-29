@@ -10,18 +10,32 @@ import html
 import re
 import sys
 import time
+from threading import Event
 
 from ..bridge import Bridge, BridgeError, StopRequested, same_page
 from ..models import Item
 
 
-def retry_call(fn, attempts: int = 3, delay_s: float = 15.0, label: str = ""):
+def _pause(seconds: float, stop: Event | None) -> None:
+    if stop is None:
+        if seconds > 0:
+            time.sleep(seconds)
+    elif stop.wait(seconds):
+        raise StopRequested()
+
+
+def retry_call(fn, attempts: int = 3, delay_s: float = 15.0, label: str = "",
+               *, stop_event: Event | None = None):
     """重试 fn()，最后一次仍失败就把异常抛出去。
 
     用于平台偶发的风控响应（知乎会返回「请求参数异常，请升级客户端后重试。」），
     这种通常等十几秒就自己好了，不值得白等下一个 30 分钟的周期。
     """
+    if attempts < 1:
+        raise ValueError("attempts 至少为 1")
     for i in range(1, attempts + 1):
+        if stop_event is not None and stop_event.is_set():
+            raise StopRequested()
         try:
             return fn()
         except StopRequested:
@@ -33,8 +47,7 @@ def retry_call(fn, attempts: int = 3, delay_s: float = 15.0, label: str = ""):
                 raise
             print(f"    [重试] {label} 第 {i}/{attempts - 1} 次失败：{e}"
                   f"，{delay_s:.0f}s 后重来", file=sys.stderr)
-            if delay_s:
-                time.sleep(delay_s)
+            _pause(delay_s, stop_event)
 
 
 class Provider:
@@ -52,6 +65,7 @@ class Provider:
 
     def __init__(self, options: dict | None = None, common: dict | None = None):
         self.options = dict(options or {})
+        self.stop_event: Event | None = None
         # 与具体站点无关的公共配置（目前只有全局关键词过滤）
         self.common = dict(common or {})
         # 只读快照。--force 在预取和抓取期间置空，后处理时恢复。
@@ -88,6 +102,13 @@ class Provider:
         #: 补上全文就正常发出去；确定补不到全文的（见 zhihu 的 `_publishable`）
         #: 照摘要发，扣着只会让它永远不进 feed。
         self.held_ids: set[str] = set()
+
+    def retry(self, fn, **options):
+        return retry_call(fn, stop_event=self.stop_event, **options)
+
+    def pause(self, seconds: float) -> None:
+        """允许手动接管打断重试等待，正在执行的浏览器请求仍由 Bridge 收尾。"""
+        _pause(seconds, self.stop_event)
 
     def opt(self, key: str, default=None):
         value = self.options.get(key)
@@ -133,6 +154,9 @@ class Provider:
         """组内首个源准备好页面后，可为同类型的源预取只读数据。"""
 
     # ---------- 可选 ----------
+
+    def validate_options(self) -> None:
+        """只验证配置，不访问网络、浏览器或账户。离线检查与正式刷新共用。"""
 
     def after_save(self, items: list[Item], bridge: Bridge | None) -> None:
         """state 和 RSS 保存成功后调用，含内容未变的轮次。items 是本轮抓取结果。"""

@@ -104,3 +104,50 @@ class ReaderTests(unittest.TestCase):
             self.assertNotIn("-sender", args)
             self.assertEqual(args[-2:], ["-execute", "/usr/bin/open -a NetNewsWire"])
             self.assertNotEqual(notify._terminal_notifier("Other"), str(exe))
+
+
+class LateDeliveryTests(unittest.TestCase):
+    def test_first_refresh_then_one_late_refresh_for_multiple_topics(self):
+        calls = []
+        pending = {"a": "1", "b": "2"}
+        def wait(expected, state):
+            calls.append("initial")
+            return pending
+        def live(_):
+            calls.append("check")
+            if calls.count("check") == 1:
+                return {"a": "1", "b": "old"}
+            return pending
+        with (patch.dict(reader.os.environ, NNW_REFRESH_DELAY=""),
+              patch.object(reader, "wait_for_pushes", side_effect=wait),
+              patch.object(reader, "live_digests", side_effect=live),
+              patch.object(reader.time, "sleep"),
+              patch.object(reader, "refresh_nnw", side_effect=lambda: calls.append("refresh")),
+              redirect_stdout(StringIO())):
+            self.assertEqual(reader.main(["--published", json.dumps(pending), "state"]), 0)
+        self.assertEqual(calls, ["initial", "refresh", "check", "check", "refresh"])
+
+    def test_no_late_refresh_without_confirmations(self):
+        for live in ({}, {"a": "still old"}, {"other": "1"}):
+            with self.subTest(live=live), patch.object(reader, "live_digests", return_value=live):
+                self.assertFalse(reader._late_delivery({"a": "1"}, Path("unused"), timeout=0))
+
+    def test_partial_completion_refreshes_once_at_timeout(self):
+        with patch.object(reader, "live_digests", return_value={"a": "1", "b": "still old"}):
+            self.assertTrue(reader._late_delivery({"a": "1", "b": "2"}, Path("unused"), timeout=0))
+
+    def test_fixed_delay_override_and_invalid_inputs(self):
+        with (patch.dict(reader.os.environ, NNW_REFRESH_DELAY="1.25"),
+              patch.object(reader, "wait_for_pushes") as wait,
+              patch.object(reader, "refresh_nnw") as refresh,
+              patch.object(reader.time, "sleep") as sleep,
+              redirect_stderr(StringIO()), redirect_stdout(StringIO())):
+            for bad in ("[]", "null", '{"t":null}', '{"t": []}'):
+                self.assertEqual(reader.main(["--published", bad, "state"]), 1)
+            self.assertEqual(reader.main(["--published", "{}", "state"]), 0)
+            for bad in ("-1", "NaN", "Infinity"):
+                reader.os.environ["NNW_REFRESH_DELAY"] = bad
+                self.assertEqual(reader.main(["--published", "{}", "state"]), 1)
+            sleep.assert_called_once_with(1.25)
+            wait.assert_not_called()
+            refresh.assert_called_once()

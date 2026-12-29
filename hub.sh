@@ -12,7 +12,7 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$SCRIPT_DIR"
+cd "$SCRIPT_DIR" || exit 1
 
 # cron/launchd/pm2 的 PATH 极简，python3 可能找不到
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
@@ -21,4 +21,4 @@ export HUB_PORT="${HUB_PORT:-8667}"
 export HUB_HOST="${HUB_HOST:-127.0.0.1}"
 
 # exec：让 python 直接接管这个进程，pm2 的信号才能正确传下去
-exec python3 "$SCRIPT_DIR/rss-hub.py"
+exec "${PYTHON:-python3}" -u "$SCRIPT_DIR/rss-hub.py" "$@"

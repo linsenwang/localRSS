@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import unicodedata
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 
 import yaml
@@ -65,6 +68,10 @@ class Config:
     feeds: list[FeedConfig]
     refresh_nnw: bool = False
 
+    @cached_property
+    def feed_paths(self) -> dict[str, Path]:
+        return {f.id: self.output_dir / f.filename for f in self.feeds}
+
     @property
     def archive_rotate_bytes(self) -> int:
         return max(0, self.archive_rotate_mb) * 1024 * 1024
@@ -88,80 +95,215 @@ def _browser_name(value) -> str:
     return str(value).strip()
 
 
+class _Loader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
+    """普通 safe_load 会悄悄接受重复字段，只留下最后一个值。"""
+
+    def construct_mapping(self, node, deep=False):
+        seen = set()
+        for key, _ in node.value:
+            if not isinstance(key, yaml.ScalarNode) or key.tag == "tag:yaml.org,2002:merge":
+                continue
+            name = (key.tag, key.value)
+            if name in seen:
+                raise ValueError(f"第 {key.start_mark.line + 1} 行有重复字段 {key.value!r}")
+            seen.add(name)
+        return super().construct_mapping(node, deep=deep)
+
+
+def _mapping(value, name: str) -> dict:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{name} 必须是映射")
+    return value
+
+
+def _list(value, name: str) -> list:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError(f"{name} 必须是列表")
+    return value
+
+
+def _boolean(value, name: str) -> bool:
+    # 避免 bool("false") 反过来启用通知、归档或某个源。
+    switch = str(value).strip().lower()
+    if switch in {"true", "yes", "on", "1"}:
+        return True
+    if switch in {"false", "no", "off", "0"}:
+        return False
+    raise ValueError(f"{name} 必须是 true 或 false")
+
+
+def _number(value, name: str, minimum: int = 1) -> int:
+    if isinstance(value, (int, str)) and not isinstance(value, bool):
+        try:
+            number = int(value)
+        except ValueError:
+            pass
+        else:
+            if number >= minimum:
+                return number
+    raise ValueError(f"{name} 必须是不小于 {minimum} 的整数")
+
+
+def _relative_name(value, name: str, *, allow_dirs: bool = False) -> str:
+    # id 同时用作 JSON、归档和过滤清单的文件名；file 可以带相对目录。
+    if (not isinstance(value, str) or not value.strip() or value != value.strip()
+            or "\\" in value or (not allow_dirs and "/" in value)
+            or any(part in {"", ".", ".."} for part in value.split("/"))
+            or any(ord(ch) < 32 for ch in value)):
+        raise ValueError(f"{name} 必须是有效的相对{'路径' if allow_dirs else '文件名'}")
+    return value
+
+
+def _unique(value: str, used: set[str], name: str) -> None:
+    # 常见 macOS 文件系统忽略大小写与 Unicode 组合形式。
+    key = unicodedata.normalize("NFC", value).casefold()
+    if key in used:
+        raise ValueError(f"{name} 与已有名称重复或冲突: {value}")
+    used.add(key)
+
+
+def _keywords(value, name: str) -> list[str]:
+    return [str(k) for k in _list(value, name) if k is not None and str(k).strip()]
+
+
+_SWITCHES = {
+    "bilibili": ("backup_history", "lightweight", "filter_self_repost", "filter_image_only",
+                 "fulltext", "show_avatar"),
+    "bilibili_notify": ("lightweight", "prefetch"),
+    "zhihu": ("lightweight", "prefetch", "fulltext", "batch_answers", "dedupe_by_content"),
+    "latepost": ("fulltext",),
+    "xiaomi_shop": ("crowdfunding",),
+}
+
+
+def _options(value, name: str, provider: str) -> dict:
+    # 仅转换已知的开关，保留自定义源的原始选项。复制后再改，避免影响 YAML 锚点。
+    options = dict(_mapping(value, name))
+    for key in _SWITCHES.get(provider, ()):
+        if options.get(key) is not None:
+            options[key] = _boolean(options[key], f"{name}.{key}")
+    return options
+
+
+def _validate_locations(cfg: Config) -> None:
+    """同一目录可以复用，但文件之间不可互相覆盖，子目录不可指向输出目录外。"""
+    output = cfg.output_dir.resolve()
+    state = cfg.state_dir.resolve()
+    archive = cfg.archive_dir.resolve()
+    logs = cfg.log_dir.resolve()
+    # run.sh 的整轮锁跟项目走，即使 -c 选择了不同目录的配置也不能覆盖它。
+    lock_dir = Path(os.environ.get("LOCAL_RSS_LOCK_DIR") or
+                    Path(__file__).resolve().parents[1] / "state/.locks").resolve()
+    files: set[str] = set()
+    directories = {output, state, archive, logs, lock_dir, state / ".locks", state / ".pending"}
+    for fixed in (cfg.path, state / "hub.json", lock_dir / "refresh.lock", lock_dir / "refresh.lock.gate"):
+        _unique(str(fixed), files, "配置文件、Hub 状态或刷新锁")
+    for f in cfg.feeds:
+        target = (output / f.filename).resolve()
+        if not target.is_relative_to(output):
+            raise ValueError(f"[{f.id}] file 超出输出目录")
+        directories.update(target.parents)
+        for path in (target, state / f"{f.id}.json", state / ".locks" / f"{f.id}.json",
+                     state / ".pending" / f"{f.id}.websub",
+                     state / ".pending" / f"{f.id}.archive.json",
+                     archive / f"{f.id}.jsonl", archive / f"{f.id}.jsonl.rotating",
+                     archive / f".{f.id}.archive.lock", archive / f".{f.id}.tail.json",
+                     logs / f"{f.id}.dropped.log"):
+            _unique(str(path), files, f"[{f.id}] 文件路径")
+    for directory in directories:
+        if unicodedata.normalize("NFC", str(directory)).casefold() in files:
+            raise ValueError(f"文件与目录路径冲突: {directory}")
+
+
 def load_config(path: str | Path) -> Config:
     path = Path(path).resolve()
-    if not path.exists():
-        raise FileNotFoundError(f"找不到配置文件: {path}")
-    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    try:
+        raw = _mapping(yaml.load(path.read_text(encoding="utf-8"), Loader=_Loader), "配置根节点")
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"找不到配置文件: {path}") from exc
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        where = f"第 {mark.line + 1} 行，第 {mark.column + 1} 列" if mark else ""
+        raise ValueError(f"YAML 格式错误（{path} {where}）") from exc
+
     base_dir = path.parent
+    bridge_cfg = _mapping(raw.get("bridge"), "bridge")
+    output_cfg = _mapping(raw.get("output"), "output")
 
-    bridge_cfg = raw.get("bridge") or {}
-    output_cfg = raw.get("output") or {}
-
-    def resolve(value: str, default: str) -> Path:
-        p = Path(value or default)
-        return p if p.is_absolute() else (base_dir / p)
+    def resolve(key: str, default: str) -> Path:
+        value = output_cfg.get(key)
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"output.{key} 必须是目录路径")
+        return base_dir / (value or default)
 
     feeds: list[FeedConfig] = []
-    for i, entry in enumerate(raw.get("feeds") or []):
+    ids = {"hub"}  # state/hub.json 属于本地 WebSub Hub。
+    for i, entry in enumerate(_list(raw.get("feeds"), "feeds")):
+        name = f"feeds[{i}]"
         if not isinstance(entry, dict):
-            raise ValueError(f"feeds[{i}] 必须是映射")
+            raise ValueError(f"{name} 必须是映射")
         feed_id = entry.get("id")
-        if not feed_id:
-            raise ValueError(f"feeds[{i}] 缺少 id")
+        if type(feed_id) is int:
+            feed_id = str(feed_id)
+        feed_id = _relative_name(feed_id, f"{name}.id")
+        _unique(feed_id, ids, f"{name}.id")
+        name += f" ({feed_id})"
         type_name = entry.get("type")
-        if not type_name:
-            raise ValueError(f"feeds[{i}] ({feed_id}) 缺少 type")
+        if not isinstance(type_name, str) or not type_name.strip():
+            raise ValueError(f"{name} 缺少 type")
+        filename = entry.get("file")
+        if filename not in (None, ""):
+            _relative_name(filename, f"{name}.file", allow_dirs=True)
+        history = entry.get("history")
+        archive = entry.get("archive")
         feeds.append(
             FeedConfig(
-                id=str(feed_id),
-                type=str(type_name),
-                title=entry.get("title") or str(feed_id),
-                description=entry.get("description") or "",
-                site_url=entry.get("site_url") or "",
-                file=entry.get("file") or "",
-                enabled=bool(entry.get("enabled", True)),
-                history=int(entry["history"]) if entry.get("history") else None,
+                id=feed_id,
+                type=type_name.strip(),
+                title=str(entry.get("title") or feed_id),
+                description=str(entry.get("description") or ""),
+                site_url=str(entry.get("site_url") or ""),
+                file=filename or "",
+                enabled=_boolean(entry.get("enabled", True), f"{name}.enabled"),
+                history=_number(history, f"{name}.history") if history is not None else None,
                 hub_url=str(entry.get("hub") or "").rstrip("/"),
-                archive=bool(entry["archive"]) if entry.get("archive") is not None else None,
-                options=dict(entry.get("options") or {}),
-                exclude_keywords=[
-                    str(k)
-                    for k in (entry.get("exclude_keywords") or [])
-                    if str(k).strip()
-                ],
+                archive=_boolean(archive, f"{name}.archive") if archive is not None else None,
+                options=_options(entry.get("options"), f"{name}.options", type_name.strip()),
+                exclude_keywords=_keywords(entry.get("exclude_keywords"), f"{name}.exclude_keywords"),
             )
         )
 
-    return Config(
+    cfg = Config(
         path=path,
         base_dir=base_dir,
-        bridge_url=bridge_cfg.get("url") or DEFAULT_URL,
-        session=bridge_cfg.get("session") or "local-rss",
-        group_title=bridge_cfg.get("group_title") or "本地 RSS",
-        # 没写这个键 = 用默认浏览器；显式写成空/false = 关掉自动打开
+        bridge_url=str(bridge_cfg.get("url") or DEFAULT_URL),
+        session=str(bridge_cfg.get("session") or "local-rss"),
+        group_title=str(bridge_cfg.get("group_title") or "本地 RSS"),
         browser=_browser_name(bridge_cfg.get("browser", DEFAULT_BROWSER)),
-        output_dir=resolve(output_cfg.get("dir"), "output"),
-        state_dir=resolve(output_cfg.get("state_dir"), "state"),
-        log_dir=resolve(output_cfg.get("log_dir"), "logs"),
-        archive_dir=resolve(output_cfg.get("archive_dir"), "archive"),
-        # 没写这个键 = 开（滚出窗口的条目一律归档），写 false 才关；单个源可再覆盖
-        archive=bool(output_cfg.get("archive", True)),
-        archive_rotate_mb=int(output_cfg.get("archive_rotate_mb", 100)),
-        history=int(output_cfg.get("history", 300)),
+        output_dir=resolve("dir", "output"),
+        state_dir=resolve("state_dir", "state"),
+        log_dir=resolve("log_dir", "logs"),
+        archive_dir=resolve("archive_dir", "archive"),
+        archive=_boolean(output_cfg.get("archive", True), "output.archive"),
+        archive_rotate_mb=_number(output_cfg.get("archive_rotate_mb", 100), "output.archive_rotate_mb", 0),
+        history=_number(output_cfg.get("history", 300), "output.history"),
         base_url=str(output_cfg.get("base_url") or "").rstrip("/"),
         hub_url=str(output_cfg.get("hub_url") or "").rstrip("/"),
-        close_session=bool(bridge_cfg.get("close_session", True)),
-        dropped_log=bool(output_cfg.get("dropped_log", False)),
-        # 没写这个键 = 开（抓完有新内容就提醒），写 false 才关
-        notify=bool(output_cfg.get("notify", True)),
-        # 没写这个键 = 点击通知不打开应用（退回原来的行为）
+        close_session=_boolean(bridge_cfg.get("close_session", True), "bridge.close_session"),
+        dropped_log=_boolean(output_cfg.get("dropped_log", False), "output.dropped_log"),
+        notify=_boolean(output_cfg.get("notify", True), "output.notify"),
         notify_app=str(output_cfg.get("notify_app") or "").strip(),
-        refresh_nnw=bool(output_cfg.get("refresh_nnw", False)),
-        # 顶层 concurrency：同时抓几个源。默认 1 = 保持原来的串行行为。
-        concurrency=max(1, int(raw.get("concurrency", 1) or 1)),
-        exclude_keywords=[
-            str(k) for k in (raw.get("exclude_keywords") or []) if str(k).strip()
-        ],
+        refresh_nnw=_boolean(output_cfg.get("refresh_nnw", False), "output.refresh_nnw"),
+        concurrency=_number(raw.get("concurrency", 1), "concurrency"),
+        exclude_keywords=_keywords(raw.get("exclude_keywords"), "exclude_keywords"),
         feeds=feeds,
     )
+    try:
+        _validate_locations(cfg)
+    except RuntimeError as exc:
+        raise ValueError("配置路径存在循环链接") from exc
+    return cfg

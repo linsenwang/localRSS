@@ -19,10 +19,17 @@
         <string>/bin/bash</string>
         <string>-ec</string>
         <string><![CDATA[
-            test -S "$HOME/.pm2/rpc.sock" || exit 69
+            rpc="${PM2_HOME:-$HOME/.pm2}/rpc.sock"
+            test -S "$rpc" || exit 69
+            # 崩溃时可能留下旧的 socket 文件。先确认有进程监听，避免 pm2 pid 自行启动 daemon。
+            python3 -c 'import socket, sys
+with socket.socket(socket.AF_UNIX) as sock:
+    sock.settimeout(1)
+    sys.exit(sock.connect_ex(sys.argv[1]))' "$rpc" 2>/dev/null || exit 69
             pid="$(pm2 pid local-rss)"
             case "$pid" in
-                0|'') exec pm2 restart local-rss --cron-restart 0 --silent ;;
+                0) exec pm2 restart local-rss --cron-restart 0 --silent ;;
+                '') exit 69 ;;
                 *[!0-9]*) exit 1 ;;
                 *) exit 0 ;;
             esac

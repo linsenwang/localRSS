@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>订阅源 · 本地 RSS</title>
+<style nonce="$nonce">
+  :root {
+    --bg: #f7f8f6; --panel: #fff; --ink: #1b2521; --soft: #596661;
+    --line: #e0e5e1; --tint: #f2f6f3; --accent: #ac3b0e; --mark: #dd5120;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #131615; --panel: #1c211f; --ink: #edf3ef; --soft: #adbab4;
+      --line: #323c37; --tint: #262e2a; --accent: #ffab87; --mark: #ca4213;
+    }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; color: var(--ink); background: var(--bg);
+    font: 15px/1.55 system-ui, -apple-system, "PingFang SC", sans-serif; }
+  main { width: min(940px, 92%); margin: 0 auto; padding: 40px 0; }
+  header, .brand, .toolbar, button, .search { display: flex; align-items: center; }
+  header, .toolbar { justify-content: space-between; gap: 16px; }
+  .brand { gap: 12px; font-weight: 650; font-size: 20px; }
+  svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.7;
+    stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
+  .logo { width: 36px; height: 36px; color: white; background: var(--mark);
+    stroke-width: 2.3; border-radius: 10px; padding: 5px; }
+  .toolbar { margin: 40px 0 18px; flex-wrap: wrap; }
+  h1 { margin: 0 0 6px; line-height: 1.25; letter-spacing: -.02em; font-size: 29px; }
+  h1 span { margin-left: 12px; font-size: 17px; font-weight: 500; color: var(--soft); }
+  p { margin: 0; font-size: 14px; color: var(--soft); }
+  input, button { font: inherit; color: inherit; }
+  button, .search { border-radius: 9px; background: var(--panel); border: 1px solid var(--line);
+    font-size: 14px; min-height: 40px; gap: 8px; padding: 8px 14px; }
+  button { cursor: pointer; white-space: nowrap; font-weight: 550; }
+  button:hover { border-color: var(--soft); }
+  button:disabled { opacity: .5; cursor: default; }
+  :focus-visible, .search:focus-within { outline: 2px solid var(--accent); outline-offset: 3px; }
+  .search { color: var(--soft); }
+  .search input { border: 0; padding: 0; outline: 0; color: var(--ink); background: none;
+    min-width: 0; width: 202px; }
+  input::placeholder { color: var(--soft); opacity: 1; }
+  ul { list-style: none; padding: 0; margin: 0; background: var(--panel);
+    border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
+  ul:empty { display: none; }
+  li { display: grid; grid-template-columns: minmax(0, 1fr) 145px 72px auto;
+    align-items: center; gap: 24px; padding: 18px 24px; font-variant-numeric: tabular-nums; }
+  li + li { border-top: 1px solid var(--line); }
+  li:hover { background: var(--tint); }
+  a { color: inherit; text-decoration: none; overflow-wrap: anywhere; justify-self: start; max-width: 100%; }
+  a:hover strong { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+  strong { font-size: 16px; font-weight: 600; }
+  a:not(:focus):not(:hover) strong { display: -webkit-box; -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3; overflow: hidden; }
+  a:not(:focus):not(:hover) span { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+  a span, time, .size { color: var(--soft); font-size: 13px; }
+  a span { display: block; margin-top: 3px; font: 12px/1.55 ui-monospace, monospace; }
+  li button { color: var(--accent); }
+  .empty { text-align: center; padding: 64px 12px; }
+  ul:not(:empty) + .empty { display: none; }
+  #manual { width: 100%; padding: 12px; background: var(--panel); border: 1px solid var(--line); }
+  #message:not(:empty) { position: fixed; left: 50%; transform: translateX(-50%); bottom: 24px;
+    width: max-content; max-width: 90vw; padding: 10px 18px; border-radius: 10px;
+    color: var(--panel); background: var(--ink); box-shadow: 0 3px 18px #0002; }
+  @media (max-width: 760px) {
+    main { padding-top: 24px; }
+    .toolbar { margin: 28px 0 16px; }
+    li { grid-template-columns: minmax(0, 1fr) auto; gap: 4px 10px; padding: 15px; }
+    li button { grid-area: 1 / 2 / 3 / 3; min-height: 44px; padding: 8px 10px; }
+    .size { display: none; }
+    time { font-size: 12px; }
+    .search, .search input { width: 100%; }
+    .search input { font-size: 16px; }
+  }
+  @media (max-width: 370px) {
+    button svg { display: none; }
+    .brand { font-size: 17px; gap: 8px; }
+  }
+</style>
+</head>
+<body>
+<svg hidden aria-hidden="true"><symbol id="copy" viewBox="0 0 24 24">
+  <rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5V3H5a2 2 0 0 0-2 2v10h2"/>
+</symbol></svg>
+<main>
+  <header>
+    <div class="brand">
+      <svg class="logo" aria-hidden="true" viewBox="0 0 24 24">
+        <circle cx="6" cy="18" r="1.8" fill="currentColor" stroke="none"/>
+        <path d="M5 11a8 8 0 0 1 8 8M5 5a14 14 0 0 1 14 14"/>
+      </svg>本地 RSS
+    </div>
+    <button id="export" type="button" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
+      导出 OPML
+    </button>
+  </header>
+  <div class="toolbar">
+    <div>
+      <h1>订阅源<span id="count" aria-live="polite">$count</span></h1>
+      <p>点标题查看 XML，复制地址后粘贴到阅读器。</p>
+    </div>
+    <label class="search" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg>
+      <input type="search" aria-label="搜索标题或文件名" placeholder="搜索标题或文件名" autocomplete="off">
+    </label>
+  </div>
+  <input id="manual" aria-label="手动复制此订阅地址" readonly hidden>
+  <ul>$rows</ul>
+  <p class="empty">还没有订阅源。首次刷新生成订阅文件后，重新打开此页即可。</p>
+  <p class="empty" id="none" hidden>没有匹配的订阅源，请换个关键词。</p>
+  <div id="message" role="status"></div>
+</main>
+<script nonce="$nonce">
+  const list = document.querySelector("ul");
+  const rows = Array.from(list.children);
+  const search = document.querySelector(".search input");
+  const download = document.querySelector("#export");
+  const manual = document.querySelector("#manual");
+  const message = document.querySelector("#message");
+  let timer;
+  function announce(text) {
+    clearTimeout(timer);
+    message.textContent = text;
+    timer = setTimeout(() => { message.textContent = ""; }, 2400);
+  }
+  async function copy(link) {
+    manual.hidden = true;
+    try {
+      await navigator.clipboard.writeText(link.href);
+    } catch {
+      // 内网 HTTP 下可能没有 Clipboard API。保留可选中的完整地址以便手动复制。
+      manual.value = link.href;
+      manual.hidden = false;
+      manual.focus();
+      manual.select();
+      let copied = false;
+      try { copied = document.execCommand("copy"); } catch {}
+      if (!copied) return announce("请复制已选中的地址");
+      manual.hidden = true;
+      link.focus({preventScroll: true});
+    }
+    announce("已复制「" + link.querySelector("strong").textContent + "」的地址");
+  }
+  for (const row of rows) {
+    const button = row.querySelector("button");
+    const link = row.querySelector("a");
+    button.hidden = false;
+    button.setAttribute("aria-label", "复制地址 " + link.querySelector("strong").textContent);
+    button.onclick = () => copy(link);
+  }
+  function filter() {
+    const term = search.value.trim().toLocaleLowerCase();
+    let total = 0;
+    for (const row of rows) {
+      row.hidden = !row.querySelector("a").textContent.toLocaleLowerCase().includes(term);
+      if (!row.hidden) total++;
+    }
+    manual.hidden = true;
+    list.hidden = !total;
+    document.querySelector("#none").hidden = total > 0 || !rows.length;
+    document.querySelector("#count").textContent = term ? total + " / " + rows.length : total;
+    download.disabled = !total;
+    download.title = "导出当前显示的 " + total + " 个订阅源";
+  }
+  search.closest("label").hidden = download.hidden = !rows.length;
+  search.addEventListener("input", filter);
+  filter();
+  download.onclick = () => {
+    const doc = document.implementation.createDocument(null, "opml");
+    doc.documentElement.setAttribute("version", "2.0");
+    const head = doc.createElement("head");
+    const title = doc.createElement("title");
+    title.textContent = document.title;
+    head.append(title);
+    const body = doc.createElement("body");
+    for (const row of rows) {
+      if (row.hidden) continue;
+      const outline = doc.createElement("outline");
+      const name = row.querySelector("strong").textContent;
+      outline.setAttribute("text", name);
+      outline.setAttribute("title", name);
+      outline.setAttribute("type", "rss");
+      outline.setAttribute("xmlUrl", row.querySelector("a").href);
+      body.append(outline);
+    }
+    doc.documentElement.append(head, body);
+    const xml = '<?xml version="1.0" encoding="UTF-8"?>\n' + new XMLSerializer().serializeToString(doc);
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob([xml], {type: "text/x-opml;charset=utf-8"}));
+    link.download = "local-rss.opml";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+  };
+</script>
+</body>
+</html>

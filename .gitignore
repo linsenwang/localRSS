@@ -1,8 +1,12 @@
 # 生成物
-output/*.xml
-output/*.tmp
+output/**/*.xml
+output/**/*.rss
+output/**/*.atom
+output/**/*.tmp
 state/*.json
 state/*.tmp
+state/.pending/
+state/.locks/
 logs/*.log
 logs/*.sample.txt
 archive/
@@ -18,3 +22,6 @@ tools/wechat_memory_reader.*.tmp
 
 # macOS
 .DS_Store
+
+# 独立试用配置的本地数据
+.example-rss/

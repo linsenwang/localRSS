@@ -35,7 +35,9 @@ def available_types() -> dict[str, type[Provider]]:
 
 
 def create(type_name: str, options: dict | None = None, common: dict | None = None) -> Provider:
-    load_providers()
+    # 调度分组已经加载过一次。同一轮的每个源无需再扫描一遍目录。
+    if type_name not in _REGISTRY:
+        load_providers()
     if type_name not in _REGISTRY:
         known = ", ".join(sorted(_REGISTRY)) or "(无)"
         raise ValueError(f"未知的源类型 {type_name!r}，已注册的类型：{known}")

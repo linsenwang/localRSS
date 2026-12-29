@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -11,6 +12,7 @@ import time
 from pathlib import Path
 
 from .hub import DEFAULT_STATE
+from .websub import live_digests
 
 BUNDLE_ID = "com.ranchero.NetNewsWire-Evergreen"
 # 只操作指定应用的菜单，不切前台，也不向用户当前的窗口发送按键。
@@ -26,28 +28,43 @@ return app:selectMenuItem(path) and "ok" or "failed"
 """
 
 
-def wait_for_pushes(expected: dict[str, str], state: Path, timeout: float = 8) -> None:
-    # hub 的 204 只表示接收通知。成功推送后才会原子更新 digests。
+def wait_for_pushes(
+    expected: dict[str, str], state: Path, timeout: float = 8,
+) -> dict[str, str]:
+    """短等待后返回尚未确认的版本。Hub 返回 204 时后台可能仍在投递。"""
     deadline = time.monotonic() + timeout
     while expected:
-        try:
-            hub = json.loads(state.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return  # 没有本地 hub
-        now = time.time()
-        pending = [
-            topic for topic, digest in expected.items()
-            if hub.get("digests", {}).get(topic) != digest
-            and any(sub.get("lease_end", 0) > now
-                    for sub in hub.get("subscriptions", {}).get(topic, []))
-        ]
+        live = live_digests(state)
+        pending = {topic: digest for topic, digest in expected.items()
+                   if topic in live and live[topic] != digest}
         if not pending:
-            return
+            break
         left = deadline - time.monotonic()
         if left <= 0:
             print(f"[刷新] 仍有 {len(pending)} 个源未确认推送，先刷新已到达的内容")
-            return
+            return pending
         time.sleep(min(left, 0.2))
+    return {}
+
+
+def _late_delivery(expected: dict[str, str], state: Path, timeout: float = 150) -> bool:
+    """后台等慢回调，至多补一次刷新。租期届满或退订都不算投递成功。"""
+    deadline = time.monotonic() + timeout
+    delivered = False
+    while expected:
+        live = live_digests(state)
+        pending = {}
+        for topic, digest in expected.items():
+            if live.get(topic) == digest:
+                delivered = True
+            elif topic in live:
+                pending[topic] = digest
+        left = deadline - time.monotonic()
+        if not pending or left <= 0:
+            break
+        expected = pending
+        time.sleep(min(1, left))
+    return delivered
 
 
 def schedule_refresh(expected: dict[str, str], state: Path, log: Path) -> None:
@@ -111,13 +128,24 @@ def main(argv: list[str]) -> int:
             state = Path(DEFAULT_STATE)
         else:
             raise ValueError("用法：python3 -m localrss.reader <更新标记文件>")
+        if not isinstance(expected, dict) or not all(
+            isinstance(digest, str) and digest for digest in expected.values()
+        ):
+            raise ValueError("更新标记需要是 topic 与摘要的映射")
         delay = os.environ.get("NNW_REFRESH_DELAY")
+        pending = None
         if delay:
-            time.sleep(float(delay))
+            seconds = float(delay)
+            if not math.isfinite(seconds) or seconds < 0:
+                raise ValueError("NNW_REFRESH_DELAY 必须是非负秒数")
+            time.sleep(seconds)
         else:
-            wait_for_pushes(expected, state)
+            pending = wait_for_pushes(expected, state)
         refresh_nnw()
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        if pending and _late_delivery(pending, state):
+            print("[刷新] 已确认迟到的推送，补一次刷新")
+            refresh_nnw()
+    except (OSError, ValueError, OverflowError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"[刷新] 失败：{exc}", file=sys.stderr)
         return 1
     return 0

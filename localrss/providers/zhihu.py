@@ -18,13 +18,13 @@ import sys
 import time
 from dataclasses import replace
 from datetime import datetime, timedelta
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from ..bridge import Bridge, BridgeError, StopRequested, same_page
 from ..feed import publication_date
 from ..models import Item, sort_key
 from . import register
-from .base import Provider, retry_call
+from .base import Provider, exclude_by_keywords
 
 API = "https://www.zhihu.com/api/v3/moments/{token}/activities"
 PROFILE = "https://www.zhihu.com/people/{token}"
@@ -40,7 +40,7 @@ ME_API = "https://www.zhihu.com/api/v4/me?include=avatar_url,avatar_url_template
 AVATAR_JS = r"""
 (async () => {
   try {
-    const r = await fetch('__URL__', { credentials: 'include' });
+    const r = await fetch('__URL__', { credentials: 'include', signal: AbortSignal.timeout(8000) });
     const j = await r.json();
     if (!r.ok || !j || !j.avatar_url) {
       return { ok: false, status: r.status,
@@ -140,7 +140,8 @@ PAGE_CHECK_JS = r"""
 LOGIN_CHECK_JS = r"""
 (async () => {
   try {
-    const r = await fetch('https://www.zhihu.com/api/v4/me', { credentials: 'include' });
+    const r = await fetch('https://www.zhihu.com/api/v4/me',
+                          { credentials: 'include', signal: AbortSignal.timeout(8000) });
     return { logged_in: r.ok, status: r.status };
   } catch (e) {
     return { logged_in: null, error: String(e) };
@@ -152,9 +153,9 @@ EXTRACT_JS = r"""
 (async () => {
   try {
 __PAGE_CHECK__
-    const r = await fetch('__URL__', { credentials: 'include' });
+    const r = await fetch('__URL__', { credentials: 'include', signal: AbortSignal.timeout(15000) });
     const j = await r.json();
-    if (!j.data) {
+    if (!r.ok || !Array.isArray(j.data)) {
       const msg = (j.error && j.error.message) || ('HTTP ' + r.status);
       return { ok: false, error: msg };
     }
@@ -205,7 +206,8 @@ __PAGE_CHECK__
 """
 
 # 右上角铃铛有三个独立的未读计数。只对有红点的分组执行网页同款「已读」操作。
-# 首页可能在其他源抓全文前就已预取，清除前再核对最新一条（含合并人数）。
+# 首页可能在其他源抓全文前就已预取。其他通知合并时第一条可能不变，
+# 所以清除前重新核对本轮检查的首页（增量检查时只需短页）。
 CLEAR_BADGE_JS = r"""
 (async () => {
   try {
@@ -225,8 +227,13 @@ __PAGE_CHECK__
 
     const recent = await fetch('__RECENT__', options);
     if (!recent.ok) throw new Error('recent HTTP ' + recent.status);
-    const head = (await recent.json()).data[0];
-    if (!head || 'zhihu-notif:' + head.id !== __ID__ || (head.merge_count || 0) !== __MERGE__) {
+    const rows = (await recent.json()).data;
+    const expected = __EXPECTED__;
+    if (!Array.isArray(rows) || rows.length !== expected.length ||
+        expected.some(([id, count, created], i) =>
+          !rows[i] || 'zhihu-notif:' + rows[i].id !== id ||
+          Number(rows[i].merge_count || 0) !== count ||
+          Number(rows[i].create_time || 0) !== created)) {
       return { ok: false, error: '抓取后通知有变化，留到下轮处理' };
     }
     const results = await Promise.allSettled(unread.map(async tab => {
@@ -249,9 +256,9 @@ NOTIFICATIONS_EXTRACT_JS = r"""
 (async () => {
   try {
 __PAGE_CHECK__
-    const r = await fetch('__URL__', { credentials: 'include' });
+    const r = await fetch('__URL__', { credentials: 'include', signal: AbortSignal.timeout(15000) });
     const j = await r.json();
-    if (!j.data) {
+    if (!r.ok || !Array.isArray(j.data)) {
       const msg = (j.error && j.error.message) || ('HTTP ' + r.status);
       return { ok: false, error: msg };
     }
@@ -276,7 +283,7 @@ __PAGE_CHECK__
     const t = c.target || {};
     const ext = c.extend || {};
     return {
-      id: n.id || '',
+      id: n.id ?? '',
       verb: c.verb || '',
       created: n.create_time || 0,
       merge_count: n.merge_count || 0,
@@ -463,6 +470,7 @@ def _extract_js(title_selectors: list[str], content_selectors: list[str]) -> str
         // 半截正文（还带个「…」），那种宁可报失败重来，也别锁进 state。
         const last = pick();
         return {{
+            finalUrl: location.href,
             title: best.title,
             content: best.content,
             hasContent: best.hasContent,
@@ -509,7 +517,7 @@ def _fetch_page_js(content_selectors: list[str]) -> str:
                 const el = doc.querySelector(sel);
                 if (el && el.innerHTML.length > minLen) {{ node = el; break; }}
             }}
-            if (!node) return {{ ok: false, reason: '未找到页面正文' }};
+            if (!node) return {{ ok: false, reason: '未找到页面正文', finalUrl: r.url }};
 
             // 折叠的正文是半截，宁可回导航路径点开「阅读全文」/「显示全部」。
             const collapsed = !!(
@@ -532,7 +540,11 @@ def _logged_in(bridge: Bridge) -> bool | None:
     只用于「接口已经失败」之后区分原因，正常路径不会多发请求。
     """
     result = bridge.evaluate(LOGIN_CHECK_JS) or {}
-    return result.get("logged_in")
+    # fetch 的 ok 在 429 / 5xx 时也是 false。这些情况应走普通重试，
+    # 不能把整组知乎源卡在三分钟的 cookie 恢复窗口里。
+    if result.get("status") in (401, 403):
+        return False
+    return True if result.get("logged_in") is True else None
 
 
 #: 「浏览器暂时交不出知乎登录 cookie」这份耐心记在 bridge 上，同一次运行里的所有
@@ -596,6 +608,10 @@ def _web_link(link: str) -> str:
     在阅读器里点开是一坨 JSON。ID 用的是原始链接（见 `_item_id`），所以这里改显示
     用的链接不会让老条目的 id 变化。
     """
+    if link.startswith("//"):
+        link = "https:" + link
+    elif link.startswith("/"):
+        link = "https://www.zhihu.com" + link
     m = re.match(r"https?://api\.zhihu\.com/(questions|answers|pins)/(\d+)", link or "")
     if not m:
         return link
@@ -711,6 +727,7 @@ def _fix_link_cards(content: str) -> str:
 _MATH_SPAN_OPEN_RE = re.compile(
     r'<span\b[^>]*class="[^"]*\bztext-math\b[^"]*"[^>]*>', re.I
 )
+_SPAN_TAG_RE = re.compile(r"</?span\b", re.I)
 _MATH_TEX_ATTR_RE = re.compile(r'data-tex="([^"]*)"', re.I)
 _MATH_EEIMG_ATTR_RE = re.compile(r'data-eeimg="\s*(\d+)')
 _MATH_TEX_SCRIPT_RE = re.compile(
@@ -725,21 +742,22 @@ _EQUATION_SRC_RE = re.compile(
 )
 
 
-def _matching_span_end(content: str, start: int) -> int:
+def _matching_span_end(content: str, start: int) -> int | None:
     """`start` 是紧跟在 `<span ...>` 之后的位置，返回配平的那个 `</span>` 之后的位置。
 
     span 里套着 span，正则的 `.*?</span>` 会在第一个 `</span>` 就收手，所以只能数层数。
     """
     depth = 1
-    for m in re.finditer(r"</?span\b", content[start:], re.I):
+    # 直接从偏移量开始，避免每道公式都复制后面整篇文章。
+    for m in _SPAN_TAG_RE.finditer(content, start):
         if m.group(0).startswith("</"):
             depth -= 1
             if depth == 0:
-                gt = content.find(">", start + m.end())
-                return gt + 1 if gt != -1 else len(content)
+                gt = content.find(">", m.end())
+                return gt + 1 if gt != -1 else None
         else:
             depth += 1
-    return len(content)
+    return None
 
 
 def _absolute_equation_src(content: str) -> str:
@@ -759,6 +777,9 @@ def _fix_math(content: str) -> str:
             continue
         tag = m.group(0)
         end = _matching_span_end(content, m.end())
+        if end is None:
+            # 标签缺失时无法判断公式边界，保留余下原文。
+            break
         inner = content[m.end():end]
 
         tex = _MATH_TEX_ATTR_RE.search(tag)
@@ -806,15 +827,18 @@ def _clean_zhihu_html(content: str) -> str:
 
     def fix_img(m: re.Match) -> str:
         tag = m.group(0)
-        real = re.search(r'data-(?:original|actualsrc)="([^"]+)"', tag)
+        real = re.search(r"""\sdata-(?:original|actualsrc)\s*=\s*("[^"]+"|'[^']+')""", tag, re.I)
         if not real:
             return tag
-        url = real.group(1)
-        if 'src="' in tag:
-            return re.sub(r'src="[^"]*"', f'src="{url}"', tag, count=1)
-        return tag[:-1] + f' src="{url}">'
+        # data-actualsrc 和 data-src 末尾也含有 src，不能把它们当成真正的 src。
+        src = "src=" + real.group(1)
+        old = re.search(r"""(?<!\S)src\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)""", tag, re.I)
+        if old:
+            return tag[:old.start()] + src + tag[old.end():]
+        end = -2 if tag.endswith("/>") else -1
+        return tag[:end].rstrip() + " " + src + tag[end:]
 
-    content = re.sub(r"<img\b[^>]*>", fix_img, content)
+    content = re.sub(r"<img\b[^>]*>", fix_img, content, flags=re.I)
     content = re.sub(r"<(script|style)\b.*?</\1>", "", content, flags=re.S | re.I)
     return content.strip()
 
@@ -903,6 +927,37 @@ def _https(url: str) -> str:
     return "https:" + url[len("http:"):] if url.startswith("http://") else url
 
 
+def _page_key(url: str) -> tuple[str, tuple[str, ...]]:
+    """识别仅交换查询参数顺序的循环翻页，不改接口实际请求的 URL。"""
+    path, _, query = url.partition("?")
+    return path, tuple(sorted(query.split("&")))
+
+
+def _notification_offset(url: str) -> int:
+    """补查只持久化通知接口给出的数字时间游标，不重放任意 URL。"""
+    if not same_page(url, NOTIFICATIONS_API):
+        return 0
+    value = parse_qs(urlsplit(url).query).get("offset", [""])[0]
+    return int(value) if value.isdecimal() and len(value) <= 12 else 0
+
+
+def _activity_query(query: str) -> str:
+    """跨轮只保存分页参数。读取旧状态时也要重新校验，地址由当前源生成。"""
+    if not isinstance(query, str) or not query or len(query) > 2048:
+        return ""
+    values = parse_qs(query)
+    parts = []
+    for name, digits in (("offset", 32), ("page_num", 9), ("limit", 3)):
+        if name != "offset" and name not in values:
+            continue
+        raw = values.get(name, [])
+        if (len(raw) != 1 or len(raw[0]) > digits or not raw[0].isascii()
+                or not raw[0].isdecimal() or int(raw[0]) <= 0):
+            return ""
+        parts.append(f"{name}={raw[0]}")
+    return "&".join(parts)
+
+
 def _as_block(content: str) -> str:
     """把一段正文放进 content 时的包装：本身已经是块级元素就别再套 `<p>`。
 
@@ -944,6 +999,9 @@ def _notification_title(o: dict) -> str:
 
 
 def _notification_item(o: dict, entry: str) -> Item:
+    notice_id = o.get("id")
+    if not isinstance(notice_id, (str, int)) or isinstance(notice_id, bool) or not str(notice_id).strip():
+        raise ValueError("知乎通知缺少有效的 ID，无法可靠去重")
     created = int(o.get("created") or 0)
     published = datetime.fromtimestamp(created) if created else None
     link = _notification_link(o)
@@ -962,7 +1020,7 @@ def _notification_item(o: dict, entry: str) -> Item:
         parts.append(f'<p><a href="{html.escape(link)}">{html.escape(link)}</a></p>')
 
     return Item(
-        id=f"zhihu-notif:{o.get('id', '')}",
+        id=f"zhihu-notif:{notice_id}",
         title=_notification_title(o),
         link=link,
         author=o.get("actor", ""),
@@ -982,14 +1040,17 @@ def _notification_item(o: dict, entry: str) -> Item:
 
 def _notification_target(item: Item) -> str:
     """只认具体内容，忽略追踪参数和锚点。已删除内容共用通知首页，不能据此判重。"""
-    if item.extra.get("kind") != "notification" or not item.link:
+    if item.extra.get("kind") not in ("notification", LIKE_DIGEST) or not item.link:
         return ""
-    url = urlsplit(item.link)
+    try:
+        url = urlsplit(_web_link(item.link))
+    except ValueError:
+        return ""
     path = url.path.rstrip("/")
     if not path or path == "/notifications":
         return ""
     path = re.sub(r"^/question/\d+/answer/", "/answer/", path)
-    return url.netloc + path
+    return url.netloc.lower() + path
 
 
 def _like_digest(pending: list[Item], now: int) -> Item:
@@ -1018,8 +1079,64 @@ def _like_digest(pending: list[Item], now: int) -> Item:
         link=pending[0].link if len(groups) == 1 else NOTIFICATIONS_PAGE,
         published=datetime.fromtimestamp(now),
         content="".join(parts),
-        extra={"kind": LIKE_DIGEST},
+        # 成员的原始记录可以比汇总更早滚出窗口。重抓这些 ID 时仍要认得它们。
+        extra={"kind": LIKE_DIGEST, "like_ids": [i.id for i in pending]},
     )
+
+
+def _like_members(items: list[Item]) -> dict[str, str]:
+    """只在汇总仍在窗口内时保留它的成员索引。"""
+    members = {}
+    for digest in items:
+        if digest.extra.get("kind") != LIKE_DIGEST:
+            continue
+        # 旧版小窗口里可能只剩汇总本身，仍能从 GUID 确认首个成员。
+        first = digest.id.removeprefix("zhihu-like-digest:")
+        if first.startswith("zhihu-notif:"):
+            members[first] = digest.id
+        ids = digest.extra.get("like_ids")
+        if isinstance(ids, list):
+            members.update((mid, digest.id) for mid in ids if isinstance(mid, str))
+    return members
+
+
+def _hidden_like(item: Item) -> bool:
+    return "like_pending_since" in item.extra or "like_digest_id" in item.extra
+
+
+def _is_like(item: Item) -> bool:
+    # “喜欢了你的评论”属于点赞，“回复了回答下你的评论”直接发布。
+    return str(item.extra.get("verb") or "").strip().startswith(("喜欢", "赞同", "点赞", "赞了"))
+
+
+def _notification_window(
+    items: list[Item], limit: int, ignored_likes: set[str], *,
+    delayed: set[str] | None = None, previous_head: Item | None = None,
+) -> list[Item]:
+    """分别保留最近的单条/汇总和接口原始记录，待发点赞两边都不占位置。"""
+    window = []
+    raw_left = limit
+    now = int(time.time())
+    previous_time = sort_key(previous_head) if previous_head and previous_head.published else float("inf")
+    for item in items:
+        if item.id in ignored_likes:
+            item.extra.pop("like_pending_since", None)
+        elif delayed and item.id in delayed and (limit > 0 or sort_key(item) > previous_time):
+            # 新回复刚好占满窗口时，仍保留上次刷新后收到的赞。不把旧历史重新排队。
+            item.extra["like_pending_since"] = now
+        if "like_pending_since" in item.extra:
+            window.append(item)
+            continue
+        if "like_digest_id" in item.extra or item.id in ignored_likes:
+            # 保留最近的原始记录，便于核对短页和续查缺口。再早的只需汇总里的 ID。
+            if raw_left > 0:
+                window.append(item)
+        elif limit > 0:
+            window.append(item)
+            limit -= 1
+        if item.extra.get("kind") != LIKE_DIGEST:
+            raw_left -= 1
+    return window
 
 
 @register
@@ -1033,6 +1150,8 @@ class ZhihuProvider(Provider):
     _image_url = ""
     _first_page: dict | None = None
     _notification_limit: int | None = None
+    _badge_head: list[Item] | None = None
+    _scan_gap: dict | None = None
 
     @property
     def mode(self) -> str:
@@ -1047,6 +1166,12 @@ class ZhihuProvider(Provider):
         if self.mode == MODE_NOTIFICATIONS:
             return NOTIFICATIONS_PAGE
         return PROFILE.format(token=self.require("token"))
+
+    def validate_options(self) -> None:
+        if self.mode == MODE_NOTIFICATIONS:
+            self.entry_name()
+        else:
+            self.require("token")
 
     def feed_image(self, bridge: Bridge | None) -> str:
         return self._image_url
@@ -1080,7 +1205,7 @@ class ZhihuProvider(Provider):
         # 头像只是锦上添花，但输出文件每轮重写：这轮取不到，XML 里的 <image>
         # 就没了。所以短暂重试两次，别让一次风控把手里的头像弄丢。
         try:
-            result = retry_call(
+            result = self.retry(
                 attempt, attempts=3, delay_s=2, label=f"知乎头像（{key}）"
             )
         except StopRequested:
@@ -1147,7 +1272,7 @@ class ZhihuProvider(Provider):
                 return current
             if time.monotonic() >= deadline:
                 return None
-            time.sleep(0.4)
+            self.pause(0.4)
 
     def _goto(self, bridge: Bridge, url: str) -> str:
         """把标签页导航到 url，等它落地后返回落地时的 URL。
@@ -1180,15 +1305,16 @@ class ZhihuProvider(Provider):
         if not 0 < size < limit or len(history) < limit:
             return 0
         head = history[0].extra
-        if head.get("entry") != self.entry_name() or head.get("scan_limit") != limit:
+        if (head.get("entry") != self.entry_name() or head.get("scan_limit") != limit
+                or head.get("scan_gap")):
             return 0
         age = time.time() - float(head.get("full_scan_at") or 0)
         return size if 0 <= age < 7200 else 0
 
-    def _first_url(self, probe: int = 0) -> str:
+    def _first_url(self, probe: int = 0, *, offset: int = 0) -> str:
         if self.mode == MODE_NOTIFICATIONS:
             limit = probe or int(self.opt("limit", 20))
-            return f"{NOTIFICATIONS_API}?limit={limit}&offset=0&entry_name={self.entry_name()}"
+            return f"{NOTIFICATIONS_API}?limit={limit}&offset={offset}&entry_name={self.entry_name()}"
         return API.format(token=quote(str(self.require("token")), safe="")) + "?offset=0&page_num=1"
 
     def _with_avatar(self, code: str) -> str:
@@ -1255,49 +1381,124 @@ class ZhihuProvider(Provider):
 
     def fetch(self, bridge: Bridge, known_ids: set[str]) -> list[Item]:
         self._image_url = ""
+        self._badge_head = None
+        self._scan_gap = None
         if self.mode == MODE_NOTIFICATIONS:
-            return self._fetch_notifications(bridge, known_ids)
+            # 只剩 ID 的汇总成员已有快照，继续参与增量检查，不能每轮都当新记录
+            # 写进归档。清除红点要核对完整的接口首页，所以在取完之后才剔除。
+            compact = _like_members(self.previous_items).keys() - known_ids if known_ids else set()
+            items = self._fetch_notifications(bridge, known_ids | compact)
+            return [i for i in items if i.id not in compact] if compact else items
         return self._fetch_activities(bridge, known_ids)
 
-    # ---------- 个人主页动态 ----------
-
     def _fetch_activities(self, bridge: Bridge, known_ids: set[str]) -> list[Item]:
+        head = next((i for i in self.previous_items if i.id in known_ids and i.published), None)
+        if not head or int(self.opt("max_pages", 5)) < 2:
+            # 首次抓取和 --force 没有历史边界。只有一页配额时优先检查首页。
+            items, _, _ = self._fetch_pages(bridge, known_ids)
+            return items
+
+        api = self._first_url().partition("?")[0]
+        stored = next((i.extra["scan_gap"] for i in self.previous_items
+                       if i.id in known_ids and i.extra.get("scan_gap")), None)
+        gap = stored if isinstance(stored, dict) else {}
+        query = _activity_query(gap.get("cursor", ""))
+        until = gap.get("until")
+        boundary = gap.get("until_id")
+        head_time = int(head.published.timestamp())
+        if (not query or type(until) is not int or not 0 < until <= head_time
+                or not isinstance(boundary, str) or not boundary):
+            query, until, boundary = "", 0, ""
+        items, complete, next_url = self._fetch_pages(
+            bridge, known_ids, resume=f"{api}?{query}" if query else "",
+            resume_after=head.id, until=until, until_id=boundary,
+        )
+        if not items:
+            return items
+        # 短时间内又出现超过 max_pages 的新动态时，先补较新的缺口，仍以最初
+        # 的历史边界为终点。翻页中断或游标停滞则留用上次成功记下的位置。
+        if stored is not None:
+            self._scan_gap = ({"cursor": query, "until": until, "until_id": boundary}
+                                  if query and not complete else {})
+        if next_url and same_page(next_url, api):
+            cursor = _activity_query(urlsplit(next_url).query)
+            if cursor and (query or not any(i.id in known_ids for i in items)):
+                until = until or head_time
+                if until > 0 and (not items[-1].published or items[-1].published.timestamp() >= until):
+                    self._scan_gap = {"cursor": cursor, "until": until, "until_id": boundary or head.id}
+        return items
+
+    def _fetch_pages(self, bridge: Bridge, known_ids: set[str],
+                     entry: str | None = None, *,
+                     resume: str = "", resume_after: str = "",
+                     until: int = 0, until_id: str = "") -> tuple[list[Item], bool, str]:
+        """返回去重的动态或通知、是否抵达末页或已知页、达到页数上限时的游标。"""
         max_pages = int(self.opt("max_pages", 5))
         url = self._first_url()
-        items: list[Item] = []
+        visited = set()
+        items: dict[str, Item] = {}
         attempts = int(self.opt("list_retries", 2)) + 1
         delay_s = float(self.opt("list_retry_delay_s", 15))
+        label = f"知乎通知（{NOTIFICATION_ENTRIES[entry]}）" if entry else "知乎动态"
+        template = NOTIFICATIONS_EXTRACT_JS if entry else EXTRACT_JS
 
         for page in range(1, max_pages + 1):
-            result = retry_call(
-                lambda u=url, p=page: self._fetch_page(bridge, u, p),
-                attempts=attempts, delay_s=delay_s, label=f"知乎动态第 {page} 页",
+            visited.add(_page_key(url))
+            current_offset = _notification_offset(url) if entry else 0
+            result = self.retry(
+                lambda u=url, p=page: self._fetch_page(bridge, u, p, template=template, label=label),
+                attempts=attempts, delay_s=delay_s, label=f"{label}第 {page} 页",
             )
 
             raw_items = result.get("items") or []
-            if not raw_items:
-                break
+            page_items = [_notification_item(o, entry) if entry else self._to_item(o) for o in raw_items]
+            # 游标落在上一页末尾时，两页可能重叠。不要让后一页的旧副本
+            # 覆盖首页较新的合并人数，也避免重复归档。
+            reached = False
+            for item in page_items:
+                # 补查以缺口出现前的时间为界。旧条目可能早已滚出 state，
+                # 不应一路翻到账号第一条通知，更不能把旧历史作为新增发出。
+                if until and item.published:
+                    stamp = item.published.timestamp()
+                    if stamp < until:
+                        reached = True
+                        continue
+                    if stamp == until and (item.id == until_id if until_id else item.id in known_ids):
+                        reached = True
+                items.setdefault(item.id, item)
 
-            page_items = [self._to_item(o) for o in raw_items]
-            items.extend(page_items)
-
-            if known_ids and page_items and all(i.id in known_ids for i in page_items):
+            if reached or result.get("is_end") or not result.get("next"):
+                return list(items.values()), True, ""
+            if not page_items:
                 break
-            if result.get("is_end") or not result.get("next"):
+            url = _https(result["next"])
+            # 动态首页持续插入少量新内容时，只要接上了上轮头条，就能把本轮
+            # 剩余的页数用来补查，不必再消耗一整页确认已知记录。
+            rejoined = resume and resume_after and resume_after in items
+            if rejoined or (known_ids and all(i.id in known_ids for i in page_items)):
+                if not until:
+                    return list(items.values()), True, ""
+                if resume:
+                    url, resume = resume, ""
+            offset = _notification_offset(url) if entry else 0
+            if _page_key(url) in visited or (current_offset and offset >= current_offset):
                 break
-            url = result["next"]
+            if page == max_pages:
+                return list(items.values()), False, url
 
-        return items
+        # 循环游标或有下一页的空页，不代表全量同步完成。
+        return list(items.values()), False, ""
 
     # ---------- 通知中心 ----------
 
     def after_save(self, items: list[Item], bridge: Bridge | None) -> None:
-        if (not items or bridge is None or self.mode != MODE_NOTIFICATIONS
+        if (not items or not self._badge_head or bridge is None or self.mode != MODE_NOTIFICATIONS
                 or self.entry_name() != "all" or self.opt("clear_badge") is not True):
             return
-        script = (CLEAR_BADGE_JS.replace("__RECENT__", self._first_url(1))
-                  .replace("__MERGE__", str(items[0].extra["merge_count"]))
-                  .replace("__ID__", json.dumps(items[0].id)))
+        expected = [(i.id, i.extra["merge_count"], int(i.published.timestamp()) if i.published else 0)
+                    for i in self._badge_head]
+        script = (CLEAR_BADGE_JS.replace("__RECENT__", self._first_url(len(expected)))
+                  .replace("__EXPECTED__", json.dumps(expected)))
         try:
             result = bridge.evaluate(script)
         except BridgeError as e:
@@ -1312,10 +1513,18 @@ class ZhihuProvider(Provider):
 
     def _probe_notifications(self, bridge: Bridge, known_ids: set[str], entry: str) -> list[Item] | None:
         """核对短页，不能确认时交给常规分页，不消耗完整首页的重试次数。"""
-        probe = (self._first_page.pop("_probe", 0) if self._first_page is not None
-                 else self._probe_limit())
+        skip, self._skip_probe = self._skip_probe, False
+        probe = self._probe_limit()
+        if self._first_page is not None:
+            prefetched = self._first_page.get("_probe")
+            if not prefetched:
+                return None  # 预取的是完整首页，直接交给常规分页。
+            if prefetched != probe or skip:
+                # 预取后可能已过两小时或改为强制刷新，不能拿短页冒充完整首页。
+                self._first_page = None
+                return None
         history = self._notification_history()
-        if not probe or self._skip_probe or len(history) < probe:
+        if not probe or skip:
             return None
         try:
             result = self._fetch_page(bridge, self._first_url(probe), 1,
@@ -1354,47 +1563,46 @@ class ZhihuProvider(Provider):
 
     def _fetch_notifications(self, bridge: Bridge, known_ids: set[str]) -> list[Item]:
         entry = self.entry_name()
-        max_pages = int(self.opt("max_pages", 5))
-        url = self._first_url()
-        items: list[Item] = []
-        attempts = int(self.opt("list_retries", 2)) + 1
-        delay_s = float(self.opt("list_retry_delay_s", 15))
-
         # 短页无法确认增量时从完整首页重抓，不沿用短页游标或消耗 max_pages 配额。
-        if max_pages > 0:
+        if int(self.opt("max_pages", 5)) > 0:
             recent = self._probe_notifications(bridge, known_ids, entry)
             if recent is not None:
+                self._badge_head = recent
+                self._scan_gap = {}
                 return recent
 
-        for page in range(1, max_pages + 1):
-            result = retry_call(
-                lambda u=url, p=page: self._fetch_page(
-                    bridge, u, p, template=NOTIFICATIONS_EXTRACT_JS,
-                ),
-                attempts=attempts, delay_s=delay_s,
-                label=f"知乎通知（{NOTIFICATION_ENTRIES[entry]}）第 {page} 页",
-            )
-
-            raw_items = result.get("items") or []
-            if not raw_items:
-                break
-
-            page_items = [_notification_item(o, entry) for o in raw_items]
-            items.extend(page_items)
-
-            if known_ids and page_items and all(i.id in known_ids for i in page_items):
-                break
-            if result.get("is_end"):
-                break
-            # 接口回的 next 是 http:// 的地址，在 https 页面里 fetch 会被当混合内容
-            # 拦掉（实测直接 Failed to fetch），这里补成 https。
-            next_url = _https(result.get("next") or "")
-            if not next_url or next_url == url:
-                break
-            url = next_url
-
+        head = next((i for i in self.previous_items
+                     if i.id in known_ids and i.extra.get("entry") == entry), None)
+        gap = (head.extra.get("scan_gap") or {}) if head else {}
+        if not isinstance(gap, dict) or not all(
+                isinstance(gap.get(k), int) and gap[k] > 0 for k in ("offset", "until")):
+            gap = {}
+        items, complete, next_url = self._fetch_pages(
+            bridge, known_ids, entry, resume=self._first_url(offset=gap["offset"]) if gap else "",
+            until=gap.get("until", 0))
+        offset = _notification_offset(next_url)
+        limit = int(self.opt("limit", 20))
+        if complete:
+            self._badge_head = items[:limit]
+        # 仅增量轮次在翻满仍未接上历史时记录缺口。初次抓取和 --force
+        # 没有旧边界，不自动向更早的历史扩展。至少两页才有首页之外的补查配额。
+        if items and head and head.published:
+            overlap = any(i.id in known_ids for i in items)
+            if offset and (gap or not overlap) and int(self.opt("max_pages", 5)) > 1:
+                until = gap.get("until", int(head.published.timestamp()))
+                if offset >= until > 0:
+                    if gap and overlap:
+                        offset = min(offset, gap["offset"])
+                    gap = {"offset": offset, "until": until}
+            # 连续两批新消息都超过分页上限时，上一轮的头条可能根本没抓到。
+            # 合并后再清理旧标记，整个源只保留一个有效的补查位置。
+            self._scan_gap = {} if complete else gap
+            if gap:
+                items[0].extra["scan_gap"] = self._scan_gap or None
         if items and int(self.opt("probe_limit", 0)) > 0:
-            items[0].extra.update(full_scan_at=int(time.time()), scan_limit=int(self.opt("limit", 20)))
+            # 显式清零以覆盖本地同 ID 条目可能带着的上轮标记。
+            checked = int(time.time()) if complete and len(items) >= limit else 0
+            items[0].extra.update(full_scan_at=checked, scan_limit=limit)
         return items
 
     def entry_name(self) -> str:
@@ -1442,16 +1650,18 @@ class ZhihuProvider(Provider):
                 if _logged_in(bridge) is False:
                     result = dict(result, no_cookie=True,
                                   error="知乎接口返回未登录（/api/v4/me 不是 200）")
-            if result.get("no_cookie") and time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            if result.get("no_cookie") and remaining > 0:
                 # 页面没问题，是浏览器这边暂时交不出登录 cookie（冷启动、刚唤醒最
                 # 典型）。在原地快重试没用（线上就是这么三连失败的），这里拉长间隔
                 # 慢慢等 —— 什么都不用做，时间到了它自己就好。
                 # 注意别在这里 reload 页面：那是用户正在看的窗口，反复刷新很难受，
                 # 而且也没有证据说刷新能加快恢复。
-                print(f"    [登录态] {result.get('error')}，{COOKIE_RETRY_S:.0f}s 后再看一次"
-                      f"（等浏览器把登录 cookie 交出来，最多等到 {deadline - time.monotonic():.0f}s 后）",
+                wait = min(COOKIE_RETRY_S, remaining)
+                print(f"    [登录态] {result.get('error')}，{wait:.0f}s 后再看一次"
+                      f"（等浏览器把登录 cookie 交出来，最多等到 {remaining:.0f}s 后）",
                       file=sys.stderr)
-                time.sleep(COOKIE_RETRY_S)
+                self.pause(wait)
                 continue
             break
         if not result or not result.get("ok"):
@@ -1496,33 +1706,92 @@ class ZhihuProvider(Provider):
             },
         )
 
+    def _activity_window(self, items: list[Item], limit: int) -> list[Item]:
+        """只为跨越窗口边界的同一内容补回已发布版和最新候选版。"""
+        window = super().trim_history(items, limit)
+        if len(items) <= limit:
+            return window
+        # 编辑前后发布时间通常相同，刚好位于边界时，只按时间截断就会
+        # 永远丢掉新版。若新版来自更晚的收藏动态，也不能先裁掉原 guid。
+        combine = self.opt("dedupe_by_content", True)
+        groups: dict[tuple[str, str], list[Item]] = {}
+        for item in window:
+            if key := _identity(item, combine_answers=combine):
+                groups.setdefault(key, []).append(item)
+        boundary = set()
+        for item in items[limit:]:
+            key = _identity(item, combine_answers=combine)
+            if key in groups:
+                groups[key].append(item)
+                boundary.add(key)
+        previous = {i.id for i in self.previous_items}
+        keep = set()
+        for key in boundary:
+            group = groups[key]
+            if key[0] != "answer" and len({_revision(i) for i in group}) == 1:
+                continue
+            for version in _version_candidates(group, "", previous):
+                if version is not None:
+                    keep.add(version.id)
+        window.extend(i for i in items[limit:] if i.id in keep)
+        return window
+
+    def _place_scan_gap(self, items: list[Item]) -> None:
+        """缺口属于整个源。仅在保留的最新记录上放一个游标，清掉各旧版本上的游标。"""
+        for item in items:
+            item.extra.pop("scan_gap", None)
+        if self._scan_gap:
+            entry = self.entry_name() if self.mode == MODE_NOTIFICATIONS else None
+            head = next((i for i in items if i.id not in self.pruned_ids and i.published
+                         and (not entry or i.extra.get("entry") == entry)), None)
+            if head:
+                head.extra["scan_gap"] = dict(self._scan_gap)
+
     def trim_history(self, items: list[Item], limit: int) -> list[Item]:
         if self.mode != MODE_NOTIFICATIONS:
-            return super().trim_history(items, limit)
+            window = self._activity_window(items, limit)
+            if self._scan_gap is not None:
+                self._place_scan_gap(window)
+            return window
 
         # 先标记再裁剪。待发点赞不挤掉 RSS 末尾的旧条目，也不会在高峰期先被裁掉。
         self._notification_limit = limit
-        now = int(time.time())
         enabled = float(self.opt("like_digest_hours", 0)) > 0
+        # 队列可能远超 history。提前识别关键词命中的点赞，让它们只占原始记录的
+        # 配额。真正的过滤和日志仍由 postprocess 针对窗口内条目完成。
+        keywords = self.common.get("exclude_keywords")
+        ignored_likes = set()
+        if keywords and len(items) > limit and (enabled or any(_hidden_like(i) for i in items)):
+            exclude_by_keywords(
+                [i for i in items if _is_like(i)], keywords, text_of=self.keyword_text,
+                on_drop=lambda i, _: ignored_likes.add(i.id),
+            )
         known = {i.id for i in self.previous_items}
         seen = {_notification_target(i) for i in self.previous_items}
+        # 旧版只在原始记录上标记汇总归属，裁剪前补齐仍能确认的成员。
+        legacy = {i.id: i for i in items
+                  if i.extra.get("kind") == LIKE_DIGEST and "like_ids" not in i.extra}
+        if legacy:
+            for item in items:
+                if digest := legacy.get(item.extra.get("like_digest_id")):
+                    digest.extra.setdefault("like_ids", []).append(item.id)
+        members = _like_members(items)
+        delayed = set()
         # 从旧到新，同一轮首次遇到的内容也只单发一次。上线前已发布的条目原样保留。
-        for item in reversed(items[:limit]):
+        # 待发点赞本身不占 history，候选区间也就不能提前按 history 截断。
+        for item in reversed(items):
             target = _notification_target(item)
-            # “喜欢了你的评论”属于点赞，“回复了回答下你的评论”直接发布。
-            verb = item.extra.get("verb", "").strip()
-            if (enabled and item.id not in known and target and target in seen
-                    and verb.startswith(("喜欢", "赞同", "点赞", "赞了"))):
-                item.extra["like_pending_since"] = now
+            if item.id in members:
+                item.extra["like_digest_id"] = members[item.id]
+                item.extra.pop("like_pending_since", None)
+            elif enabled and item.id not in known and target and target in seen and _is_like(item):
+                delayed.add(item.id)
             seen.add(target)
 
-        window = []
-        for item in items:
-            if "like_pending_since" in item.extra:
-                window.append(item)
-            elif limit > 0:
-                window.append(item)
-                limit -= 1
+        head = self.previous_items[0] if self.previous_items else None
+        window = _notification_window(items, limit, ignored_likes, delayed=delayed, previous_head=head)
+        if self._scan_gap is not None:
+            self._place_scan_gap(window)
         return window
 
     def _group_likes(self, items: list[Item], merged: list[Item]) -> list[Item]:
@@ -1534,29 +1803,40 @@ class ZhihuProvider(Provider):
         if pending and now - min(i.extra["like_pending_since"] for i in pending) >= interval:
             # 从首条待发通知起算，后续点赞不推迟截止时间。没有新通知时也能发出。
             digest = _like_digest(pending, now)
-            for item in pending:
-                del item.extra["like_pending_since"]
-                item.extra["like_digest_id"] = digest.id
-            merged.append(digest)
-            merged.sort(key=sort_key, reverse=True)
-            # 发布后恢复普通历史上限，避免下一次空刷新才挤掉末尾条目。
-            if self._notification_limit is not None:
-                del merged[self._notification_limit:]
-            self.derived_items += 1
+            limit = self._notification_limit
+            # 同秒抵达的评论优先。汇总会被立刻裁掉或挤掉一条本轮新回复时，
+            # 保留队列到下次刷新，保证回复至少进入一次订阅。
+            ignored_likes = {i.id for i, _ in self.dropped_items if _is_like(i)}
+            singles = [i for i in merged if not _hidden_like(i) and i.id not in ignored_likes]
+            edge = singles[limit - 1] if limit and len(singles) >= limit else None
+            if (edge is None or (not edge.extra.get("scan_gap") and sort_key(edge) < sort_key(digest)
+                                 and any(i.id == edge.id for i in self.previous_items))):
+                for item in pending:
+                    del item.extra["like_pending_since"]
+                    item.extra["like_digest_id"] = digest.id
+                merged.append(digest)
+                merged.sort(key=sort_key, reverse=True)
+                if limit is not None:
+                    merged[:] = _notification_window(merged, limit, ignored_likes)
+                self.derived_items += 1
 
         dropped = {i.id for i, _ in self.dropped_items}
         kept = [i for i in merged if i.id not in dropped]
-        visible = [i for i in kept if "like_pending_since" not in i.extra
-                   and "like_digest_id" not in i.extra]
+        visible = [i for i in kept if not _hidden_like(i)]
         self.grouped_items = len(kept) - len(visible)
         return visible
 
     def postprocess(self, items: list[Item], bridge: Bridge) -> list[Item]:
         if self.mode == MODE_NOTIFICATIONS:
             return self._group_likes(super().postprocess(items, bridge), items)
+        merged = items
         # 上一轮在正文里标的 ＋/－ 记号先还原成干净正文：去重、编辑幅度、关键词
         # 过滤都只看原文。最后再按 extra.edit_base 重新标注（见 _annotate_edit）。
         for item in items:
+            # 老版本曾在补全文前登记摘要。首次补全失败后若作者先编辑，
+            # 旧候选会误拦同一摘要的新版本，即使从来没有一版真正进过 RSS。
+            if item.extra.get("held"):
+                _forget_owner(self.seen_content, item)
             clean = item.extra.get("edit_clean")
             if clean:
                 if _answer_id(item):
@@ -1595,6 +1875,9 @@ class ZhihuProvider(Provider):
             items = self._enrich_fulltext(items, bridge)
         # 回答等新版全文到手后静默替换，文章等其他类型继续比较编辑幅度。
         items = self._prune_edits(items)
+        if self._scan_gap and self.pruned_ids:
+            # 裁剪时的头条可能刚被新版替换。
+            self._place_scan_gap(merged)
         # 这轮被压下、留在 state 里但不出现在 RSS 的条数（cli 从「过滤掉」里减掉）。
         # 按 state 里现有的标记数，不是「本轮新压下几条」—— 压下的版本会一直留到
         # 下一次编辑，只算一次的话后面每轮都会把它误算成「过滤掉」。
@@ -1629,6 +1912,7 @@ class ZhihuProvider(Provider):
                 for i in all_items:
                     if i.id in self.held_ids:
                         i.extra["held"] = True
+                        _forget_owner(self.published_content, i)
                 if self.held_ids:
                     items = [i for i in all_items if i.id not in self.held_ids]
                     print(f"    [全文] {len(self.held_ids)} 条全文还没到手，"
@@ -1704,29 +1988,14 @@ class ZhihuProvider(Provider):
                     hidden.add(item.id)
                     self.note_drop(item, "同一回答已发布过（跨窗口去重）")
                 continue
-            # 首选曾经进入 RSS 的 guid。旧数据可能没有指纹，退回已锁定的全文。
-            previous = [
-                i for i in group
-                if not i.extra.get("edit_suppressed") and not i.extra.get("held")
-                and (i.id in owners or i.extra.get("rss_guid") or _has_fulltext(i))
-            ]
-            published = max(previous, key=lambda i: (
-                i.id == owner, bool(i.extra.get("rss_guid")), i.id in owners,
-                _revision(i), -sort_key(i)
-            ), default=None)
-            # 相同更新时间只需一份正文。优先延续已发布的动作，避免仅因收藏
-            # 换了 guid；若此前没有发布，照旧选时间最早的动态。
-            latest = max(group, key=lambda i: (
-                _revision(i), i is published,
-                bool(published and i.extra.get("verb") == published.extra.get("verb")),
-                _has_fulltext(i), -sort_key(i),
-            ))
+            published, latest = _version_candidates(group, owner, owners)
             latest.extra.pop("edit_suppressed", None)
             for item in group:
                 if item is published or item is latest:
                     continue
                 hidden.add(item.id)
-                if _revision(item) < _revision(latest) and item.extra.get("edit_suppressed"):
+                if (_revision(item) < _revision(latest)
+                        and (item.extra.get("edit_suppressed") or item.extra.get("held"))):
                     self.pruned_ids.add(item.id)
                 else:
                     self.note_drop(item, "同一回答的重复动作或旧版本")
@@ -1773,10 +2042,9 @@ class ZhihuProvider(Provider):
             group.sort(key=_revision, reverse=True)
             newest = group[0]
             older = group[1:]
-            # 阅读器里那一版 = 比 newest 早、且没被「改得太少」压下的最新一版。
-            # 被压下的版本还在 state 里，但它从没进过 RSS，不能拿它当基准。
+            # 被压下或仍在等全文的版本都没进过 RSS，不能拿它们当基准。
             published = next(
-                (i for i in older if not i.extra.get("edit_suppressed")), None
+                (i for i in older if not i.extra.get("edit_suppressed") and not i.extra.get("held")), None
             )
 
             if _answer_id(newest):
@@ -1872,7 +2140,7 @@ class ZhihuProvider(Provider):
         # 回答、收藏、编辑可能同时指向同一页面。网页只返回当前正文，
         # 在本批待补条目间共享一次请求；已锁定的旧版本不参与，仍用于比较编辑。
         todo: dict[tuple[str, str, str], list[Item]] = {}
-        for item in pending[:budget]:
+        for item in pending:
             item_type = item.extra.get("type", "")
             item_id = _id_from_link(item.link)
             # 连页面都定位不了的：type 不在选择器表里（知乎又出了新类型），或者根本
@@ -1885,7 +2153,11 @@ class ZhihuProvider(Provider):
                 print(f"    [全文] {item_type or '(无类型)'} {item_id or '(无链接)'} "
                       f"没有可用的页面选择器，取不到全文，照摘要发（不再重试）")
                 continue
-            todo.setdefault((item_type, _web_link(item.link), item_id), []).append(item)
+            # 预算按实际请求的页面算。没有选择器的类型和同页的其他动作
+            # 不会再多发请求，也无需把它们留到下一轮。
+            key = (item_type, _web_link(item.link), item_id)
+            if key in todo or len(todo) < budget:
+                todo.setdefault(key, []).append(item)
 
         if todo:
             print(f"    [全文] 待补 {len(pending)} 条，本次请求 {len(todo)} 个页面")
@@ -1920,7 +2192,7 @@ class ZhihuProvider(Provider):
                 got = f"{len(body)} 字符" if body else "页面没有正文"
                 print(f"    [全文] {n}/{len(todo)} {item_type} {item_id} ({got})")
             if not batch and n < len(todo):
-                time.sleep(random.randint(ITEM_DELAY_MS, ITEM_DELAY_MS + 2000) / 1000)
+                self.pause(random.randint(ITEM_DELAY_MS, ITEM_DELAY_MS + 2000) / 1000)
         return items
 
     def _fetch_answer_pair(self, bridge: Bridge, first: str, second: str) -> dict[str, dict]:
@@ -1953,7 +2225,7 @@ class ZhihuProvider(Provider):
             except RuntimeError:
                 if attempt >= max_retries:
                     raise
-                time.sleep(retry_sleep)
+                self.pause(retry_sleep)
 
     def _fulltext(self, bridge: Bridge, item_type: str, url: str, item_id: str) -> str:
         if item_type == "pin":
@@ -1993,6 +2265,12 @@ class ZhihuProvider(Provider):
     @staticmethod
     def _fetched_body(item_type: str, url: str, val: dict | None) -> str | None:
         """单篇和批量直取共用同一套重定向、折叠和正文完整性检查。"""
+        final_url = str((val or {}).get("finalUrl") or "")
+        if final_url and not same_page(final_url, url):
+            # 回答被删/想法随机跳转时，落地页上可能是别人的正文。
+            # 问题没有描述也必须先确认拿到的是原问题页面。
+            print(f"    [全文] 直取页面被重定向到 {final_url}，改走页面渲染", file=sys.stderr)
+            return None
         if not val or not val.get("ok"):
             reason = (val or {}).get("reason") or "空返回"
             # 问题没有描述时页面上本来就没有正文，不算失败；其他情况退回导航，
@@ -2001,15 +2279,11 @@ class ZhihuProvider(Provider):
                 return ""
             print(f"    [全文] 直取页面失败（{reason}），改走页面渲染", file=sys.stderr)
             return None
-        final_url = str(val.get("finalUrl") or "")
-        if final_url and not same_page(final_url, url):
-            # 回答被删/想法随机跳转时，落地页上可能是别人的正文
-            print(f"    [全文] 直取页面被重定向到 {final_url}，改走页面渲染", file=sys.stderr)
-            return None
         if val.get("collapsed"):
             print("    [全文] 页面正文是折叠的，改走页面渲染", file=sys.stderr)
             return None
-        return _clean_zhihu_html(val.get("content", ""))
+        body = _clean_zhihu_html(val.get("content", ""))
+        return body if body or item_type in OPTIONAL_CONTENT_TYPES else None
 
     def _from_page(self, bridge: Bridge, item_type: str, url: str) -> str:
         selectors = FULLTEXT_SELECTORS.get(item_type)
@@ -2021,10 +2295,14 @@ class ZhihuProvider(Provider):
         # _goto 会回读确认真的到了目标页，没到就（换新标签页）再来一次 ——
         # 否则这里会拿着上一页的 DOM 当正文，或者被下面的重定向检查误判成风控。
         final_url = self._goto(bridge, url)
-        if final_url and not same_page(final_url, url):
+        if not same_page(final_url, url):
             raise RuntimeError(f"页面被重定向到 {final_url}（内容不可用或触发风控）")
 
         val = bridge.evaluate(_extract_js(title_sels, content_sels))
+        # 等待正文稳定的几秒里也可能发生二次跳转。
+        rendered_url = (val or {}).get("finalUrl") or final_url
+        if not same_page(rendered_url, url):
+            raise RuntimeError(f"渲染期间被重定向到 {rendered_url}")
         if not val or not val.get("hasContent"):
             if item_type in OPTIONAL_CONTENT_TYPES:
                 # 问题可以没有描述（很常见），页面上就没有那块 —— 不是抓取失败
@@ -2035,7 +2313,10 @@ class ZhihuProvider(Provider):
             # 不如报失败让上层重来一次
             raise RuntimeError("正文仍是折叠状态（没能点开「显示全部」）")
 
-        return _clean_zhihu_html(val.get("content", ""))
+        body = _clean_zhihu_html(val.get("content", ""))
+        if not body and item_type not in OPTIONAL_CONTENT_TYPES:
+            raise RuntimeError("清理后页面正文为空")
+        return body
 
     def _pin_api(self, bridge: Bridge, pin_id: str) -> str:
         # fetch 只带当前标签页的 cookie：页面不在知乎上时这个接口必定回
@@ -2068,9 +2349,10 @@ class ZhihuProvider(Provider):
             elif block.get("url"):
                 parts.append(f'<a href="{block["url"]}">{block["url"]}</a>')
 
-        if not "".join(parts).strip():
+        content = _clean_zhihu_html("\n".join(parts))
+        if not content:
             raise RuntimeError("pin API 返回内容为空")
-        return _clean_zhihu_html("\n".join(parts))
+        return content
 
 
 def _body_of(content: str) -> str:
@@ -2113,6 +2395,27 @@ def _revision(item: Item) -> int:
     return int(item.extra.get("updated") or 0)
 
 
+def _version_candidates(group: list[Item], owner: str, owners: set[str]) -> tuple[Item | None, Item]:
+    """同一内容只需比较已发布版与最新候选版，裁剪和去重使用一致的选择规则。"""
+    previous = [
+        i for i in group
+        if not i.extra.get("edit_suppressed") and not i.extra.get("held")
+        and (i.id in owners or i.extra.get("rss_guid") or _has_fulltext(i))
+    ]
+    published = max(previous, key=lambda i: (
+        i.id == owner, bool(i.extra.get("rss_guid")), i.id in owners, _has_fulltext(i),
+        _revision(i), -sort_key(i)
+    ), default=None)
+    # 相同更新时间只需一份正文。优先延续已发布的动作，避免仅因收藏
+    # 换了 guid；若此前没有发布，照旧选时间最早的动态。
+    latest = max(group, key=lambda i: (
+        _revision(i), i is published,
+        bool(published and i.extra.get("verb") == published.extra.get("verb")),
+        _has_fulltext(i), -sort_key(i),
+    ))
+    return published, latest
+
+
 def _identity(item: Item, combine_answers: bool = True) -> tuple[str, str] | None:
     """回答按回答 ID 合并动作；其他类型保持原来的链接 + 动作。"""
     if combine_answers and (answer := _answer_id(item)):
@@ -2134,15 +2437,40 @@ def _edit_text(content: str) -> str:
     return re.sub(r"\s+", "", html.unescape(text))
 
 
+def _edit_ops(old: str | list[str], new: str | list[str]) -> list[tuple[str, int, int, int, int]]:
+    """固定两端没动的文字或段落，只把中间交给 SequenceMatcher。
+
+    重复字很多时整段比较会很慢，还可能把「甲甲甲甲 → 甲乙甲甲」
+    中的一处替换对齐为两字插入、两字删除。返回的下标仍对应原始序列。
+    """
+    start = 0
+    left, right = len(old), len(new)
+    while start < left and start < right and old[start] == new[start]:
+        start += 1
+    while left > start and right > start and old[left - 1] == new[right - 1]:
+        left -= 1
+        right -= 1
+
+    ops = []
+    if start:
+        ops.append(("equal", 0, start, 0, start))
+    if left > start or right > start:
+        sm = difflib.SequenceMatcher(None, old[start:left], new[start:right], autojunk=False)
+        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+            ops.append((tag, start + i1, start + i2, start + j1, start + j2))
+    if left < len(old):
+        ops.append(("equal", left, len(old), right, len(new)))
+    return ops
+
+
 def _edit_chars(old: str, new: str) -> int:
     """两个版本之间改动了多少字（插入 + 删除 + 替换里较长的那边）。"""
     old_text, new_text = _edit_text(old), _edit_text(new)
     if old_text == new_text:
         return 0
-    sm = difflib.SequenceMatcher(None, old_text, new_text, autojunk=False)
     return sum(
         max(i2 - i1, j2 - j1)
-        for tag, i1, i2, j1, j2 in sm.get_opcodes()
+        for tag, i1, i2, j1, j2 in _edit_ops(old_text, new_text)
         if tag != "equal"
     )
 
@@ -2198,8 +2526,7 @@ def _diff_para(old_text: str, new_text: str, context: int = 40) -> str:
     不靠颜色：RSS 阅读器基本都会把 inline style 洗掉，`－` / `＋` 和 `〔…〕`
     这类记号即使标签被拆光了也还在。两侧没动的部分只在改动点附近留一点上下文。
     """
-    sm = difflib.SequenceMatcher(None, old_text, new_text, autojunk=False)
-    ops = sm.get_opcodes()
+    ops = _edit_ops(old_text, new_text)
     parts: list[str] = []
     for n, (tag, i1, i2, j1, j2) in enumerate(ops):
         if tag != "equal":
@@ -2247,9 +2574,8 @@ def _annotate_edit(old: str, new: str) -> str:
     if old_keys == new_keys:
         return new
 
-    sm = difflib.SequenceMatcher(None, old_keys, new_keys, autojunk=False)
     out: list[str] = []
-    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+    for tag, i1, i2, j1, j2 in _edit_ops(old_keys, new_keys):
         if tag == "equal":
             out.extend(b[2] for b in new_blocks[j1:j2])
             continue
@@ -2264,10 +2590,10 @@ def _annotate_edit(old: str, new: str) -> str:
         for p in range(pairs):
             old_b = old_blocks[i1 + p]
             new_b = new_blocks[j1 + p]
-            ratio = difflib.SequenceMatcher(
-                None, old_b[0], new_b[0], autojunk=False
-            ).ratio()
-            if old_b[1] and new_b[1] and ratio >= 0.5:
+            matches = sum(end - start for tag, start, end, _, _ in _edit_ops(old_b[0], new_b[0])
+                          if tag == "equal")
+            # 沿用 SequenceMatcher.ratio() 的 2 * 匹配长度 / 总长度 >= 0.5。
+            if old_b[1] and new_b[1] and 4 * matches >= len(old_b[0]) + len(new_b[0]):
                 out.append(_diff_para(old_b[1], new_b[1]))
             else:
                 out.append(_mark(old_b[2], "－"))
@@ -2378,7 +2704,6 @@ def _dedupe_by_content(
             if on_drop is not None:
                 on_drop(item, "正文与另一条重复（dedupe_by_content）")
             continue
-        in_window.add(key)
         first = _seen_time(registry.get(key))
         owner = _seen_owner(registry.get(key))
         # 只有「发布者是别人」才拦：发布者就是自己的，说明这条一直在窗口里、
@@ -2391,6 +2716,8 @@ def _dedupe_by_content(
                     f"正文早先已发布过（首次 {first[:16]}，跨窗口去重）",
                 )
             continue
+        # 被跨窗口规则丢弃的旧动作不能占用名额，真正发过的那条可能排在后面。
+        in_window.add(key)
         published[key] = f"{first or now}|{item.id}"
         kept.append(item)
 

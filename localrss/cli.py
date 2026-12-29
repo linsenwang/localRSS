@@ -11,11 +11,13 @@ import signal
 import sys
 import threading
 import time
-from collections import deque
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import Counter
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from datetime import datetime
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from . import feed as feed_mod
 from . import notify
@@ -23,9 +25,10 @@ from . import providers
 from . import reader
 from . import websub
 from .archive import Archive, human_size
+from .atomic import atomic_write_text
 from .bilibili_history import backup_daily
 from .bridge import Bridge, BridgeError, StopRequested, check_bridge
-from .config import Config, load_config
+from .config import Config, FeedConfig, load_config
 from .models import Item
 from .providers.base import plain_text
 from .store import Store
@@ -71,21 +74,44 @@ def _mute_signals() -> None:
         signal.signal(sig, signal.SIG_IGN)
 
 
+@contextmanager
+def _stop_signals():
+    """给清理和抓取临时安装退出处理器，作为库调用 main 时不改变调用方环境。"""
+    stop = threading.Event()
+    previous = {}
+    if threading.current_thread() is threading.main_thread():
+        previous = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        _setup_signals(stop)
+        yield stop
+    finally:
+        for sig, handler in previous.items():
+            if handler is not None and signal.getsignal(sig) is not handler:
+                signal.signal(sig, handler)
+
+
 def _tab_label(tab: dict) -> str:
-    """标签页在日志里怎么显示：优先 URL，没有就退到标题。"""
-    return str(tab.get("url") or tab.get("title") or "?")
+    """仅展示可定位标签页的站点和路径，不把查询参数、用户名或片段写入日志。"""
+    label = str(tab.get("title") or "?")
+    try:
+        url = urlsplit(str(tab.get("url") or ""))
+        if url.scheme in ("http", "https") and url.hostname:
+            label = f"{url.scheme}://{url.netloc.rsplit('@', 1)[-1]}{url.path}"
+    except ValueError:
+        pass
+    text = "".join(ch if ch.isprintable() else " " for ch in label)
+    return " ".join(text.split())[:240] or "?"
 
 
 def _feed_url(cfg: Config, feed_cfg) -> str:
     """feed 的订阅地址 —— 阅读器订阅用它，WebSub 通知 hub 时也用同一个。"""
-    if cfg.base_url:
-        return f"{cfg.base_url}/{feed_cfg.filename}"
-    return feed_cfg.filename
+    filename = quote(feed_cfg.filename)
+    return f"{cfg.base_url}/{filename}" if cfg.base_url else filename
 
 
 def _needs_browser(feed_cfg, types: dict) -> bool:
-    """这个源要不要浏览器；未知类型按默认（要）处理。"""
-    return getattr(types.get(feed_cfg.type), "needs_browser", True)
+    """未知类型会在创建 provider 时单独报错，无需提前启动浏览器。"""
+    return feed_cfg.type in types and getattr(types[feed_cfg.type], "needs_browser", True)
 
 
 def _group_key(feed_cfg, types: dict) -> str:
@@ -120,6 +146,31 @@ def _feed_groups(feeds, types: dict) -> dict[str, list]:
     for feed_cfg in feeds:
         groups.setdefault(_group_key(feed_cfg, types), []).append(feed_cfg)
     return groups
+
+
+def _group_plan(groups: dict[str, list]) -> tuple[list[str], dict[str, str]]:
+    """先提交被依赖的源，保证即使只有一个工作线程也不会互相等。
+
+    IT之家只在合成合集时读取商品清单。单独刷新 IT之家时照常读取磁盘快照，
+    不额外抓取未选中的源。
+    """
+    by_id = {f.id: key for key, feeds in groups.items() for f in feeds}
+    dependencies = {}
+    for key, feeds in groups.items():
+        for f in feeds:
+            if f.type == "ithome":
+                target = str(f.options.get("dedupe_feed") or "").strip()
+                try:
+                    days = float(f.options.get("dedupe_days", 30))
+                except (ValueError, TypeError):
+                    days = 30
+                if target in by_id and days > 0:
+                    dependencies[key] = by_id[target]
+    graph = {key: [dependencies[key]] if key in dependencies else [] for key in groups}
+    try:
+        return list(TopologicalSorter(graph).static_order()), dependencies
+    except CycleError as exc:
+        raise ValueError(f"dedupe_feed 出现循环依赖：{' → '.join(exc.args[1])}") from exc
 
 
 def _short(path: object) -> str:
@@ -196,12 +247,11 @@ def _write_dropped_log(
         title = " ".join((item.title or "").split()) or "(无标题)"
         lines.append(f"{reason} | {when} | {title} | {item.link or '-'}")
 
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    atomic_write_text(log_path, "\n".join(lines) + "\n", mode=0o600)
 
 
 def _make_provider(feed_cfg, cfg: Config):
-    return providers.create(
+    provider = providers.create(
         feed_cfg.type,
         {"group_title": cfg.group_title, **feed_cfg.options},
         {
@@ -209,10 +259,65 @@ def _make_provider(feed_cfg, cfg: Config):
             "exclude_keywords": cfg.exclude_keywords + feed_cfg.exclude_keywords,
             # 跨源去重要读另一个 feed 的 XML（见 ithome 的 dedupe_feed）
             "output_dir": str(cfg.output_dir),
+            "feed_paths": cfg.feed_paths,
+            "history": feed_cfg.history or cfg.history,
             # 同一个 provider 的不同源不能共用增量缓存。
             "state_path": str(cfg.state_dir / f"{feed_cfg.id}.json"),
         },
     )
+    provider.validate_options()
+    return provider
+
+
+def _check_url(name: str, url: str, *, allow_fragment: bool = False) -> None:
+    try:
+        parts = urlsplit(url)
+        valid = (parts.scheme in {"http", "https"} and parts.hostname
+                 and parts.port != 0 and parts.username is None and (allow_fragment or "#" not in url)
+                 and not any(ch.isspace() or ord(ch) < 32 for ch in url))
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError(f"{name} 需要完整的 HTTP(S) 地址")
+
+
+def cmd_check(cfg: Config, only: list[str], *, quiet: bool = False) -> int:
+    """离线检查源的必填项与地址，不调用 setup/fetch 或创建任何目录。"""
+    feeds = cfg.enabled_feeds(only)
+    if not feeds:
+        raise ValueError("没有启用的源")
+    types = providers.available_types()
+    _group_plan(_feed_groups(feeds, types))
+    if any(_needs_browser(f, types) for f in feeds):
+        _check_url("bridge.url", cfg.bridge_url)
+    if cfg.base_url:
+        _check_url("output.base_url", cfg.base_url)
+        if "?" in cfg.base_url:
+            raise ValueError("output.base_url 不能包含查询参数或片段")
+    errors = []
+    for f in feeds:
+        try:
+            provider = _make_provider(f, cfg)
+            if f.type == "wechat_mp":
+                provider.require("db_dir")
+            page_url = provider.page_url()
+            path = Path(f.filename)
+            if (path.suffix.lower() not in {".xml", ".rss", ".atom"}
+                    or any(part.startswith(".") for part in path.parts)):
+                print(f"[{f.id}] 内置 HTTP 服务不会提供这个文件：{f.filename}", file=sys.stderr)
+            _check_url("site_url", f.site_url or page_url, allow_fragment=True)
+            hub = f.hub_url or cfg.hub_url
+            if hub:
+                _check_url("hub", hub)
+                if not cfg.base_url:
+                    raise ValueError("启用 WebSub 需要配置 output.base_url")
+        except (ValueError, OSError, TypeError, OverflowError) as exc:
+            errors.append(f"[{f.id}] {exc}")
+    if errors:
+        raise ValueError("\n".join(errors))
+    if not quiet:
+        print(f"配置检查通过，{len(feeds)} 个启用源（离线检查，未抓取）")
+    return 0
 
 
 def _load_state(feed_cfg, cfg: Config):
@@ -221,8 +326,63 @@ def _load_state(feed_cfg, cfg: Config):
     return store, store.load()
 
 
+def _archive_evicted(
+    arch: Archive, state_dir: Path, before: list[Item], items: list[Item],
+    merged: list[Item], absorbed: set[str],
+) -> int:
+    """先保住窗口外的旧版本和本轮直接滚出窗口的条目，再允许更新 state。"""
+    saved = {i.id for i in merged} | absorbed
+    evicted = {i.id: i for i in before if i.id not in saved}
+    gone = list(evicted.values())
+    for item in items:
+        if not item.id or item.id in saved:
+            continue
+        old = evicted.get(item.id)
+        if old is not None:
+            # 同一轮抓到的编辑可能直接滚出窗口。原文和有效的新版本都要保留。
+            item = Store.merge_version(old, item)
+            if item == old:
+                continue
+        gone.append(item)
+
+    # 归档盘可能临时不可用。待补写的数据和源状态放在同一个盘，恢复后一并归档。
+    pending = state_dir / ".pending" / f"{arch.feed_id}.archive.json"
+    try:
+        rows = json.loads(pending.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        rows = []
+    if not isinstance(rows, list) or not all(Item.valid_record(row) for row in rows):
+        raise ValueError(f"待归档数据损坏，请检查 {pending}")
+    if not rows and not gone:
+        return 0
+    batch = [Item.from_dict(row) for row in rows] + gone
+    try:
+        count = arch.append(batch, dedupe_recent=True)
+    except OSError as exc:
+        if gone:
+            # 只在两个位置都不能落盘时中止这个源，保留原状态供下一轮重试。
+            # 长期离线时，同一批超出窗口的记录可能每轮都被抓到。
+            seen = {}
+            for row in rows:
+                seen.setdefault(row["id"], []).append(row)
+            size = len(rows)
+            for item in gone:
+                row = item.to_dict()
+                versions = seen.setdefault(item.id, [])
+                if row not in versions:
+                    rows.append(row)
+                    versions.append(row)
+            if len(rows) != size:
+                atomic_write_text(pending, json.dumps(rows, ensure_ascii=False), mode=0o600)
+        print(f"[{arch.feed_id}] 归档暂不可用，{len(rows)} 条下轮重试：{exc}", file=sys.stderr)
+        return 0
+    if rows:
+        pending.unlink(missing_ok=True)
+    return count
+
+
 def _run_feed(feed_cfg, cfg: Config, bridge: Bridge | None, force: bool = False,
-              *, provider=None, peers=(), state=None) -> dict:
+              *, provider=None, peers=(), state=None, dependency: Future | None = None) -> dict:
     provider = provider or _make_provider(feed_cfg, cfg)
     store, before = state or _load_state(feed_cfg, cfg)
     provider.previous_items = [] if force else before
@@ -240,7 +400,9 @@ def _run_feed(feed_cfg, cfg: Config, bridge: Bridge | None, force: bool = False,
     items = provider.fetch(bridge, known)
     # --force 只绕过抓取时的增量检查。后处理仍需区分已发布的通知和新通知。
     provider.previous_items = before
-    merged, added = store.merge_items(before, items, trim_history=provider.trim_history)
+    # 使用默认窗口时先裁剪再复制嵌套字段，避免 --force 对大量出窗条目做深拷贝。
+    trim = None if type(provider).trim_history is providers.Provider.trim_history else provider.trim_history
+    merged, added = store.merge_items(before, items, trim_history=trim)
 
     # 跨窗口的去重指纹：窗口内的对比靠条目本身，窗口外的靠这份表
     # （条目会被 history 裁掉，表不会 —— 见 providers/zhihu.py 的 _dedupe_by_content）
@@ -248,6 +410,9 @@ def _run_feed(feed_cfg, cfg: Config, bridge: Bridge | None, force: bool = False,
     # provider 自己的旧条目清理（公众号按时间窗口，见 wechat_mp.prune_superseded）。
     # 知乎的编辑换代不在这里：要先补全文、比改动大小，见 postprocess 里的 _prune_edits。
     merged = provider.prune_superseded(merged)
+    if dependency is not None:
+        # 抓取阶段仍可并行，只在真正读 XML 前等待。上游失败时仍可用上次成功的文件。
+        dependency.exception()
     # 过滤/去重/补全放在合并之后：改规则时存量条目也会被重新筛一遍。
     visible = provider.postprocess(merged, bridge)
     # 被 postprocess 判定不该留在 state 里的（知乎被新版本取代的旧版本）：
@@ -273,65 +438,15 @@ def _run_feed(feed_cfg, cfg: Config, bridge: Bridge | None, force: bool = False,
     # 不能拿 added（那是抓到的原始条数）：被关键词过滤掉的不算，被并进合集的
     # 单条也不单算（合集自己是一条新条目，会正常算进来）。
     before_guids = {i.rss_guid for i in before}
-    new_visible = sum(1 for item in visible if item.rss_guid not in before_guids)
+    new_guids = {item.rss_guid for item in visible} - before_guids
     # 上一轮被扣住、这一轮进了 feed 的条目（见 zhihu 的 _publishable /
     # _enrich_fulltext）：全文补上了，或者确定补不到、不再扣。对阅读器来说同样是新
     # 内容。它们的 id 早就在 state 里了，光看 before_ids 认不出来，所以靠条目上那个
     # held 标记 —— 在这里摘掉，跟着下面 store.save(merged) 一起落盘。
-    released = sum(1 for item in visible if item.extra.pop("held", False))
-    new_visible += released
-
-    # 过滤清单：丢了哪些、为什么丢，写一份到 logs/<id>.dropped.log（覆盖写）。
-    # 这份文件只为人看，跟 RSS/state 无关，失败也不该让整轮算失败。
-    dropped_log_path = ""
-    if cfg.dropped_log:
-        dropped_log_path = str(cfg.log_dir / f"{feed_cfg.id}.dropped.log")
-        try:
-            _write_dropped_log(
-                Path(dropped_log_path), feed_cfg, len(merged), len(visible),
-                provider.dropped_items,
-            )
-        except OSError as e:
-            dropped_log_path = ""
-            print(f"[{feed_cfg.id}] 过滤清单写入失败：{e}", file=sys.stderr)
-
-    # postprocess 会就地补全条目（比如知乎全文），要把结果落盘，
-    # 否则下次运行还得重抓一遍。注意存的是 merged（全量），不是 visible。
-    if merged != before or fingerprints_changed or not store.path.exists():
-        store.save(merged)
-
-    # 持续归档：把「本轮离开了 state 的条目」追加进 archive/<id>.jsonl。
-    # 离开 state = 被 history 挤出窗口（最常见）、或者被新版本取代的旧版本
-    # （见 zhihu 的 `_prune_edits`）；它们还在上一轮的 before 里，带着当时后处理
-    # 好的内容（比如知乎全文）。
-    # 另外补一类极端的：本次抓到、但一进来就被挤出窗口的（history 小 + 一次抓一大批）。
-    # 内容已经包含在别的条目里的（bilibili 的合集成员）由 provider 报出来跳过 ——
-    # 那不是丢，是换了地方，见 Provider.absorbed_ids。
-    # RSS 条数不受影响，只是这些内容不再随着下一轮运行消失。
-    archived = 0
-    archive_path = ""
-    arch = _archive_for(feed_cfg, cfg)
-    if arch is not None:
-        saved_ids = {i.id for i in merged}
-        absorbed = provider.absorbed_ids(merged)
-        gone = [
-            i for i in before
-            if i.id not in saved_ids and i.id not in absorbed
-        ]
-        gone += [
-            i for i in items
-            if i.id not in saved_ids
-            and i.id not in before_ids
-            and i.id not in absorbed
-        ]
-        if gone:
-            try:
-                arch.append(gone)
-                archived = len(gone)
-                archive_path = str(arch.live)
-            except OSError as e:
-                # 归档失败不该让整轮算失败 —— RSS 已经生成了，只是这份历史没留下来
-                print(f"[{feed_cfg.id}] 归档失败：{e}", file=sys.stderr)
+    released_guids = {item.rss_guid for item in visible if item.extra.pop("held", False)}
+    released_guids.update(item.rss_guid for item in visible if item.extra.pop("rss_unreported", False))
+    released = len(released_guids & before_guids)
+    new_visible = len(new_guids | released_guids)
 
     output_path = cfg.output_dir / feed_cfg.filename
     # feed 的订阅地址：既是 RSS 里的 <atom:link rel="self">，也是 WebSub 通知 hub 的 topic
@@ -344,26 +459,84 @@ def _run_feed(feed_cfg, cfg: Config, bridge: Bridge | None, force: bool = False,
         self_url=feed_url,
         hub_url=feed_cfg.hub_url or cfg.hub_url,
         image_url=provider.feed_image(bridge),
+        as_bytes=True,  # 内容比较、写盘和摘要复用同一份字节。
     )
-    changed = feed_mod.write_if_changed(output_path, rss)
-    provider.after_save(items, bridge)
+    # 先完整生成 RSS 再提交：正文构建失败或输出盘已满时，不要让增量窗口提前推进。
+    dirty = merged != before or fingerprints_changed or not store.path.exists()
+    arch = _archive_for(feed_cfg, cfg)
+    archived = 0
+    saved = False
+    digest = None
+
+    def commit(*, replacing: bool = True) -> None:
+        nonlocal archived, saved, digest
+        if arch is not None:
+            archived = _archive_evicted(
+                arch, cfg.state_dir, before, items, merged, provider.absorbed_ids(merged),
+            )
+        # 频道标题、关键词规则也可能单独改变 XML。同步推进状态版本，使并发旧快照失效。
+        if dirty or replacing:
+            store.save(merged)
+            saved = True
+        if replacing and (feed_cfg.hub_url or cfg.hub_url):
+            # 在 XML 可见前记录意图。若进程在更名时退出，补投会核对磁盘的真实摘要。
+            digest = hashlib.sha256(rss).hexdigest()
+            websub.Delivery(cfg.state_dir, feed_cfg.id, feed_url).remember(digest)
+
+    with store.publication():
+        try:
+            changed = feed_mod.write_if_changed(output_path, rss, before_replace=commit)
+        except OSError:
+            # 临时 XML 和 state 均已落盘，最后一步更名仍可能失败。保留已补的全文，
+            # 同时让下轮成功上架的条目还能触发通知。使用独立标记，不干预全文过滤。
+            if saved and new_visible and (added or provider.derived_items or released):
+                for item in merged:
+                    if item.rss_guid in new_guids or item.rss_guid in released_guids:
+                        item.extra["rss_unreported"] = True
+                store.save(merged)
+            raise
+        if not changed:
+            # 过滤、补全文进度和待发布记录只影响 state。
+            commit(replacing=False)
+
+        # 过滤清单：丢了哪些、为什么丢，写一份到 logs/<id>.dropped.log（覆盖写）。
+        # 这份文件只为人看，跟 RSS/state 无关，失败也不该让整轮算失败。
+        dropped_log_path = ""
+        if cfg.dropped_log:
+            dropped_log_path = str(cfg.log_dir / f"{feed_cfg.id}.dropped.log")
+            try:
+                _write_dropped_log(
+                    Path(dropped_log_path), feed_cfg, len(merged), len(visible),
+                    provider.dropped_items,
+                )
+            except OSError as e:
+                dropped_log_path = ""
+                print(f"[{feed_cfg.id}] 过滤清单写入失败：{e}", file=sys.stderr)
+
+    try:
+        provider.after_save(items, bridge)
+    except StopRequested:
+        raise
+    except Exception as exc:
+        # 已成功发布的 XML 仍需通知下游，不能被标记已读等附带操作拦住。
+        print(f"[{feed_cfg.id}] 保存后操作失败：{exc}", file=sys.stderr)
     return {
         "path": str(output_path),
         "changed": changed,
-        "digest": (hashlib.sha256(rss.encode("utf-8")).hexdigest()
-                   if changed and (cfg.refresh_nnw or os.environ.get("LOCAL_RSS_CHANGE_FILE")) else None),
+        "digest": digest,
         "total": len(visible),
         "added": added,
         "new_visible": new_visible,
         "dropped": dropped,
         "grouped": grouped,
         "held": held,
+        "pending_scans": sum(i.pending_scans for i in merged),
         "suppressed": suppressed,
         "released": released,
         "derived": provider.derived_items,
         "dropped_log": dropped_log_path,
         "archived": archived,
-        "archive_path": archive_path,
+        "archive_path": str(arch.live) if archived else "",
     }
 
 
@@ -377,6 +550,14 @@ def _archive_line(item: Item) -> str:
     return f"{when} | {title} | {item.link or '-'}"
 
 
+def _archive_incomplete(feed_id: str, action: str, issues: dict) -> bool:
+    if not (issues["invalid_rows"] or issues["read_errors"]):
+        return False
+    print(f"[{feed_id}] 归档{action}不完整，跳过 {issues['invalid_rows']} 条无效记录，"
+          f"{issues['read_errors']} 个文件未完整读取", file=sys.stderr)
+    return True
+
+
 def cmd_archive_stats(cfg: Config) -> int:
     """每个源一行：归档了几个文件、多大、多少条、时间范围。"""
     if cfg.archive:
@@ -387,12 +568,20 @@ def cmd_archive_stats(cfg: Config) -> int:
     else:
         rotate = "全局已关闭"
     print(f"== 归档（{_short(cfg.archive_dir)}，{rotate}）==")
+    incomplete = False
     for feed_cfg in cfg.feeds:
         arch = _archive_for(feed_cfg, cfg)
         if arch is None:
             print(f"  {feed_cfg.id:<24} 已关闭（archive: false）")
             continue
-        s = arch.stats()
+        try:
+            s = arch.stats()
+        except OSError as exc:
+            incomplete = True
+            print(f"[{feed_cfg.id}] 归档读取失败（{type(exc).__name__}）", file=sys.stderr)
+            continue
+        if _archive_incomplete(feed_cfg.id, "统计", s):
+            incomplete = True
         if not s["files"]:
             print(f"  {feed_cfg.id:<24} 还没有归档"
                   "（条目滚出 history 窗口时才会进来）")
@@ -402,7 +591,7 @@ def cmd_archive_stats(cfg: Config) -> int:
             span = f"{s['first']:%Y-%m-%d} ~ {s['last']:%Y-%m-%d}"
         print(f"  {feed_cfg.id:<24} {s['files']} 个文件  "
               f"{human_size(s['bytes']):>9}  {s['items']} 条  {span}")
-    return 0
+    return int(incomplete)
 
 
 def cmd_archive_dump(
@@ -420,31 +609,36 @@ def cmd_archive_dump(
         return 2
 
     keyword = grep.strip().lower()
-    records = (
-        rec for rec in arch.iter_records()
-        if not keyword
-        or keyword in _archive_haystack(Item.from_dict(rec["item"]))
-    )
-    if limit > 0:
-        # 要「最新的 N 条」，所以得读完才知道尾巴 —— deque 只留 N 条，内存是常数
-        records = iter(deque(records, maxlen=limit))
-    for rec in records:
-        if as_json:
-            print(json.dumps(rec, ensure_ascii=False))
+    def matches(rec: dict) -> bool:
+        return not keyword or keyword in _archive_haystack(Item.from_dict(rec["item"]))
+
+    issues = Counter()
+    try:
+        if limit > 0:
+            records = arch.tail_records(limit, predicate=matches if keyword else None, issues=issues)
         else:
-            print(_archive_line(Item.from_dict(rec["item"])))
-    return 0
+            records = (rec for rec in arch.iter_records(issues=issues) if matches(rec))
+        for rec in records:
+            if as_json:
+                print(json.dumps(rec, ensure_ascii=False))
+            else:
+                print(_archive_line(Item.from_dict(rec["item"])))
+    except OSError as exc:
+        print(f"[{feed_id}] 归档导出失败（{type(exc).__name__}）", file=sys.stderr)
+        return 1
+    return int(_archive_incomplete(feed_id, "导出", issues))
 
 
-def main(argv: list[str] | None = None) -> int:
-    refresh_start = time.monotonic()
+def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        prog="rss.py",
+        prog="rss.py", allow_abbrev=False,
         description="用 Kimi WebBridge 抓取动态并生成 RSS",
     )
     parser.add_argument("-c", "--config", default=DEFAULT_CONFIG, help="配置文件路径")
     parser.add_argument("feeds", nargs="*", help="只处理这些源 id（默认全部）")
     parser.add_argument("--list", action="store_true", help="列出配置里的源")
+    parser.add_argument("--status", action="store_true", help="只读查看输出、状态、归档大小和 WebSub 确认情况")
+    parser.add_argument("--check", action="store_true", help="离线检查配置、地址和源必填项，不抓取")
     parser.add_argument("--list-types", action="store_true", help="列出已支持的源类型")
     parser.add_argument(
         "--keep-tabs",
@@ -479,55 +673,55 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--limit",
         type=int,
-        default=0,
         help="--archive-dump 最多打印多少条（默认 0 = 全部；给 N 时取最新的 N 条）",
     )
     parser.add_argument(
         "--grep",
-        default="",
         help="--archive-dump 只打印标题/正文/链接/作者命中这个关键词的条目",
     )
     parser.add_argument(
         "--json",
         action="store_true",
-        help="--archive-dump 输出 JSONL（原始归档记录），不输出可读文本",
+        help="--archive-dump 输出 JSONL 原始归档记录，--status 输出 JSON 数组",
     )
-    args = parser.parse_args(argv)
+    args = parser.parse_intermixed_args(argv)
+    dump = args.archive_dump is not None
+    actions = (args.list, args.list_types, args.status, args.check, args.clean,
+               args.ping, args.archive_stats, dump)
+    if sum(actions) > 1:
+        raise ValueError("一次只能执行一个查询或维护命令")
+    args.maintenance = any(actions)
+    if args.maintenance and (args.keep_tabs or args.force):
+        raise ValueError("--keep-tabs 和 --force 只用于抓取")
+    if args.json and not (args.status or dump):
+        raise ValueError("--json 需要配合 --status 或 --archive-dump")
+    if not dump and (args.limit is not None or args.grep is not None):
+        raise ValueError("--limit 和 --grep 需要配合 --archive-dump")
+    if args.limit is not None and args.limit < 0:
+        raise ValueError("--limit 不能为负数")
+    if args.feeds and (args.list or args.list_types or args.clean or args.archive_stats or dump):
+        raise ValueError("此命令不接受额外的源 id")
+    return args
 
-    # 停止信号先只置位，等当前这次 WebBridge 调用收尾再中断（见 _setup_signals）。
-    stop = threading.Event()
-    _setup_signals(stop)
 
-    if args.list_types:
-        for name, cls in sorted(providers.available_types().items()):
-            print(f"{name:12} {cls.description}")
-        return 0
-
+def check_refresh_request(argv: list[str]) -> int:
+    """仅在需要接管其他任务时调用，先确认本次参数和目标可以用于抓取。"""
     try:
-        cfg = load_config(args.config)
-    except (FileNotFoundError, ValueError) as e:
-        print(f"配置错误: {e}", file=sys.stderr)
+        args = _parse_args(argv)
+        if args.maintenance:
+            raise ValueError("维护命令不能接管抓取任务")
+        return cmd_check(load_config(args.config), args.feeds, quiet=True)
+    except (OSError, ValueError) as exc:
+        print(f"接管前检查失败，原任务继续运行：{exc}", file=sys.stderr)
         return 2
 
-    if args.list:
-        for f in cfg.feeds:
-            mark = " " if f.enabled else "x"
-            print(f"[{mark}] {f.id:24} type={f.type:10} {f.title}")
-        return 0
 
-    # 归档查询：只读本地文件，不需要 WebBridge，所以放在建 bridge 之前
-    if args.archive_stats:
-        return cmd_archive_stats(cfg)
-    if args.archive_dump:
-        return cmd_archive_dump(
-            cfg, args.archive_dump, limit=args.limit, grep=args.grep, as_json=args.json
-        )
-
-    if args.clean:
-        # 并发时按站点分了 session（见 _group_session），残留的标签页也分散在
-        # 这些 session 里；逐个清，别只清主 session 就以为干净了。
-        types = providers.available_types()
-        sessions = [cfg.session]
+def cmd_clean(cfg: Config, stop: threading.Event) -> int:
+    # 并发时按站点分了 session（见 _group_session），残留的标签页也分散在
+    # 这些 session 里；逐个清，别只清主 session 就以为干净了。
+    types = providers.available_types()
+    sessions = [cfg.session]
+    try:
         if cfg.concurrency > 1:
             groups = _feed_groups([f for f in cfg.feeds if f.enabled], types)
             sessions += [
@@ -538,65 +732,147 @@ def main(argv: list[str] | None = None) -> int:
                 for name in [key] + [urlsplit(f.site_url).netloc.lower() for f in group]
                 if name
             ]
-        closed = 0
-        left: list[dict] = []
-        for i, session in enumerate(dict.fromkeys(sessions)):
-            bridge = Bridge(
-                url=cfg.bridge_url, session=session, browser=cfg.browser,
-                stop=stop.is_set,
-            )
-            if i == 0:
-                try:
-                    check_bridge(bridge)
-                except BridgeError as e:
-                    print(str(e), file=sys.stderr)
-                    return 3
-                except StopRequested:
-                    print("[停止] 清理刚开始就被中断信号打断，本次什么也没关。",
-                          file=sys.stderr)
-                    return 130
-            c, remaining = bridge.close_session()
-            closed += c
-            left.extend(remaining)
-        print(f"[清理] 关闭了 {closed} 个标签页")
-        # 关不掉的（没记进 session 的孤儿标签页）得让用户知道，别以为清干净了
-        for tab in left:
-            print(f"[清理] 没关掉，需要手动关：{_tab_label(tab)}", file=sys.stderr)
-        return 0
-
-    try:
-        feeds = cfg.enabled_feeds(args.feeds)
-    except ValueError as e:
-        print(f"参数错误: {e}", file=sys.stderr)
+    except ValueError as exc:
+        print(f"配置错误：{exc}", file=sys.stderr)
         return 2
+    closed = 0
+    left: list[dict] = []
+    for i, session in enumerate(dict.fromkeys(sessions)):
+        if stop.is_set():
+            return 130
+        bridge = Bridge(
+            url=cfg.bridge_url, session=session, browser=cfg.browser,
+            stop=stop.is_set,
+        )
+        if i == 0:
+            try:
+                check_bridge(bridge)
+            except BridgeError as e:
+                print(str(e), file=sys.stderr)
+                return 3
+            except StopRequested:
+                print("[停止] 清理刚开始就被中断信号打断，本次什么也没关。",
+                      file=sys.stderr)
+                return 130
+        c, remaining = bridge.close_session()
+        closed += c
+        left.extend(remaining)
+    print(f"[清理] 关闭了 {closed} 个标签页")
+    # 关不掉的（没记进 session 的孤儿标签页）得让用户知道，别以为清干净了
+    for tab in left:
+        print(f"[清理] 没关掉，需要手动关：{_tab_label(tab)}", file=sys.stderr)
+    return 130 if stop.is_set() else int(bool(left))
 
-    if not feeds:
-        print("没有需要处理的源。", file=sys.stderr)
-        return 1
 
-    # --ping：只通知 hub，不抓取。不需要 WebBridge，所以放在创建 bridge 之前。
-    if args.ping:
-        if not any(f.hub_url or cfg.hub_url for f in feeds):
-            print(
-                "没有配置 hub（config.yaml 的 output.hub_url），无从通知。",
-                file=sys.stderr,
-            )
-            return 2
-        failed = 0
-        for feed_cfg in feeds:
-            output_path = cfg.output_dir / feed_cfg.filename
-            if not output_path.exists():
-                # feed 文件都没有，hub 抓过去只会 404，别白白发通知
-                print(f"[{feed_cfg.id}] 跳过：{output_path} 还不存在", file=sys.stderr)
-                continue
-            if not _notify_hub(feed_cfg, cfg):
-                failed += 1
-        return 1 if failed else 0
+def cmd_ping(cfg: Config, feeds: list[FeedConfig]) -> int:
+    """手动通知 Hub，不执行抓取或启动浏览器。"""
+    if not any(f.hub_url or cfg.hub_url for f in feeds):
+        print(
+            "没有配置 hub（config.yaml 的 output.hub_url），无从通知。",
+            file=sys.stderr,
+        )
+        return 2
+    failed = 0
+    for feed_cfg in feeds:
+        if not (feed_cfg.hub_url or cfg.hub_url):
+            continue
+        output_path = cfg.output_dir / feed_cfg.filename
+        if not output_path.is_file():
+            failed += 1
+            print(f"[{feed_cfg.id}] 无法通知，缺少 RSS 文件：{output_path}", file=sys.stderr)
+            continue
+        delivery = websub.Delivery(cfg.state_dir, feed_cfg.id, _feed_url(cfg, feed_cfg))
+        digest = delivery.pending(output_path)
+        if not _notify_hub(feed_cfg, cfg):
+            failed += 1
+        elif digest:
+            delivery.accepted(digest)
+    return 1 if failed else 0
 
+
+def _run_group(group: list[FeedConfig], cfg: Config, bridge: Bridge | None, stop: threading.Event,
+               force: bool, dependency: Future | None) -> list[tuple]:
+    """按组串行抓；返回 [(feed, result, error)]，不抛给线程池。"""
+    out: list[tuple] = []
+    pending = []
+    for feed_cfg in group:
+        if stop.is_set():
+            raise StopRequested()
+        try:
+            provider = _make_provider(feed_cfg, cfg)
+            provider.stop_event = stop
+            # 同站预取前就要知道哪些源已有历史，整轮复用同一份快照。
+            state = _load_state(feed_cfg, cfg)
+            provider.previous_items = [] if force else state[1]
+            pending.append((feed_cfg, provider, state))
+        except Exception as e:
+            out.append((feed_cfg, None, e))
+    for index, (feed_cfg, provider, state) in enumerate(pending):
+        # 停止信号在两次调用之间生效：要么整源跳过，要么由 bridge 在源内部抛出
+        if stop.is_set():
+            out.append((feed_cfg, None, StopRequested()))
+            break
+        try:
+            started = time.monotonic()
+            peers = []
+            if index == 0:
+                peers = [p for _, p, _ in pending[1:] if type(p) is type(provider)]
+            r = _run_feed(feed_cfg, cfg, bridge, force=force,
+                          provider=provider, peers=peers, state=state, dependency=dependency)
+        except StopRequested as e:
+            out.append((feed_cfg, None, e))
+            break
+        except Exception as e:
+            out.append((feed_cfg, None, e))
+        else:
+            r["elapsed"] = time.monotonic() - started
+            out.append((feed_cfg, r, None))
+    # 复用 B 站组的登录态。历史备份独立于 RSS 的过滤、推送和归档窗口。
+    if (not stop.is_set() and os.environ.get("LOCAL_RSS_SCHEDULED") == "1"
+            and any(f.type == "bilibili" and f.options.get("backup_history") is True for f in group)):
+        try:
+            backup_daily(bridge, cfg.archive_dir, cfg.group_title)
+        except StopRequested as e:
+            out.append((group[0], None, e))
+        except Exception as e:
+            print(f"[bilibili-history] 备份失败，下轮重试：{e}", file=sys.stderr)
+    return out
+
+
+def _report_source(feed_cfg: FeedConfig, r: dict) -> None:
+    extras = [f"共 {r['total']} 条"]
+    if r["added"] != r["new_visible"]:
+        extras.append(f"抓到 {r['added']} 条新记录")
+    if r["dropped"]:
+        extras.append(f"过滤 {r['dropped']} 条")
+    if r["grouped"]:
+        extras.append(f"并入合集 {r['grouped']} 条")
+    if r["held"]:
+        extras.append(f"另有 {r['held']} 条待发")
+    if r.get("pending_scans"):
+        extras.append(f"待补分页 {r['pending_scans']} 处")
+    if r["suppressed"]:
+        extras.append(f"{r['suppressed']} 条只改了少量文字，不重发")
+    if r["released"]:
+        extras.append(f"补发 {r['released']} 条")
+    extras.append(f"耗时 {r['elapsed']:.2f}s")
+    print(f"[{feed_cfg.id}] 新增 {r['new_visible']} 条"
+          f"（{'，'.join(extras)}）-> {_short(r['path'])}")
+    if r["archived"]:
+        print(f"    [归档] {r['archived']} 条 -> {_short(r['archive_path'])}")
+
+
+def _refresh(cfg: Config, feeds: list[FeedConfig], stop: threading.Event, refresh_start: float,
+             *, force: bool, keep_tabs: bool) -> int:
     # 只有依赖浏览器的源才建 Bridge。读本地文件的源（type 的 needs_browser=False）
     # 不该因为 WebBridge 没开就整个跑不了 —— 比如只想刷新公众号推送的时候。
     types = providers.available_types()
-    groups = _feed_groups(feeds, types)
+    try:
+        groups = _feed_groups(feeds, types)
+        order, dependencies = _group_plan(groups)
+    except ValueError as e:
+        print(f"配置错误: {e}", file=sys.stderr)
+        return 2
     concurrency = max(1, min(cfg.concurrency, len(groups)))
 
     # 同站共用一个 Bridge/session，允许同页预取，导航和后处理仍然串行。
@@ -616,7 +892,7 @@ def main(argv: list[str] | None = None) -> int:
                 browser=cfg.browser, stop=stop.is_set,
             )
 
-    close_tabs = cfg.close_session and not args.keep_tabs
+    close_tabs = cfg.close_session and not keep_tabs
     failed = 0
     interrupted = False
     #: 本轮有新内容的源，抓完汇总成一条 macOS 通知（见文件末尾）
@@ -633,73 +909,54 @@ def main(argv: list[str] | None = None) -> int:
         closed += count
         left.extend(remaining)
 
-    def run_group(key: str, group: list) -> list[tuple]:
-        """按组串行抓；返回 [(feed, result, error)]，不抛给线程池。"""
-        out: list[tuple] = []
-        pending = []
-        for feed_cfg in group:
-            try:
-                provider = _make_provider(feed_cfg, cfg)
-                # 同站预取前就要知道哪些源已有历史，整轮复用同一份快照。
-                state = _load_state(feed_cfg, cfg)
-                provider.previous_items = [] if args.force else state[1]
-                pending.append((feed_cfg, provider, state))
-            except Exception as e:
-                out.append((feed_cfg, None, e))
-        for index, (feed_cfg, provider, state) in enumerate(pending):
-            # 停止信号在两次调用之间生效：要么整源跳过，要么由 bridge 在源内部抛出
-            if stop.is_set():
-                out.append((feed_cfg, None, StopRequested()))
-                break
-            try:
-                started = time.monotonic()
-                peers = []
-                if index == 0:
-                    peers = [p for _, p, _ in pending[1:] if type(p) is type(provider)]
-                r = _run_feed(feed_cfg, cfg, bridges.get(key), force=args.force,
-                              provider=provider, peers=peers, state=state)
-            except StopRequested as e:
-                out.append((feed_cfg, None, e))
-                break
-            except Exception as e:
-                out.append((feed_cfg, None, e))
-            else:
-                r["elapsed"] = time.monotonic() - started
-                out.append((feed_cfg, r, None))
-        # 复用 B 站组的登录态。历史备份独立于 RSS 的过滤、推送和归档窗口。
-        if (not stop.is_set() and os.environ.get("LOCAL_RSS_SCHEDULED") == "1"
-                and any(f.type == "bilibili" and f.options.get("backup_history") for f in group)):
-            try:
-                backup_daily(bridges[key], cfg.archive_dir, cfg.group_title)
-            except StopRequested as e:
-                out.append((group[0], None, e))
-            except Exception as e:
-                print(f"[bilibili-history] 备份失败，下轮重试：{e}", file=sys.stderr)
-        return out
-
     executor = ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="feed")
+    # 通知只发送轻量表单，实际投递仍由 Hub 限流。慢请求不应阻塞其他站点关标签页。
+    publisher = ThreadPoolExecutor(max_workers=4, thread_name_prefix="publish")
+    publishing = {}
+    submitted = {}
+    browser_only_failure = False
+
+    def publish(f, digest: str | None = None) -> None:
+        if stop.is_set() or not (f.hub_url or cfg.hub_url):
+            return
+        delivery = websub.Delivery(cfg.state_dir, f.id, _feed_url(cfg, f))
+        if not digest:
+            digest = delivery.pending(cfg.output_dir / f.filename)
+            if not digest:
+                return
+            print(f"[{f.id}] 重试上轮未确认的 WebSub 通知")
+        job = publisher.submit(_notify_hub, f, cfg)
+        publishing[job] = (delivery, digest)
+
+    def submit(key: str) -> None:
+        dependency = submitted.get(dependencies.get(key))
+        submitted[key] = executor.submit(
+            _run_group, groups[key], cfg, bridges.get(key), stop, force, dependency,
+        )
+
     try:
-        # 本地和直连源在 daemon/浏览器就绪前就能开工。串行模式保留配置顺序。
-        futures = {}
-        pending_groups = groups
+        # 无需浏览器的源提前开工。若浏览器不可用，串行模式也继续处理这些源。
         if browser_groups:
             if concurrency > 1:
-                pending_groups = browser_groups
-                for key, group in groups.items():
-                    if key not in browser_groups:
-                        futures[executor.submit(run_group, key, group)] = key
+                for key in order:
+                    if key not in browser_groups and (
+                        key not in dependencies or dependencies[key] in submitted
+                    ):
+                        submit(key)
             try:
                 prepare_bridges()
             except BridgeError as e:
                 print(str(e), file=sys.stderr)
-                if not futures:
-                    return 3
-                # 已启动的源仍要正常汇总和推送。
+                browser_only_failure = len(browser_groups) == len(groups)
                 failed += sum(len(group) for group in browser_groups.values())
-                pending_groups = {}
+                for group in browser_groups.values():
+                    for source in group:
+                        publish(source)
 
-        for key, group in pending_groups.items():
-            futures[executor.submit(run_group, key, group)] = key
+        for key in order:
+            if key not in submitted and (key not in browser_groups or key in bridges):
+                submit(key)
+        futures = {future: key for key, future in submitted.items()}
         for fut in as_completed(futures):
             # 并发组有独立 session，抓完即关，不等其他站点、全文或 hub。
             key = futures[fut]
@@ -716,6 +973,8 @@ def main(argv: list[str] | None = None) -> int:
                 group = groups[futures[fut]]
                 failed += len(group)
                 print(f"[{group[0].id}] 组内抓取失败: {e}", file=sys.stderr)
+                for source in group:
+                    publish(source)
                 continue
 
             for feed_cfg, r, err in results:
@@ -725,35 +984,19 @@ def main(argv: list[str] | None = None) -> int:
                 if err is not None:
                     failed += 1
                     print(f"[{feed_cfg.id}] 失败: {err}", file=sys.stderr)
+                    # 抓取失败不妨碍补投磁盘上次成功发布的 XML。
+                    publish(feed_cfg)
                     continue
 
-                extras = [f"共 {r['total']} 条"]
-                if r["added"] != r["new_visible"]:
-                    extras.append(f"抓到 {r['added']} 条新记录")
-                if r["dropped"]:
-                    extras.append(f"过滤 {r['dropped']} 条")
-                if r["grouped"]:
-                    extras.append(f"并入合集 {r['grouped']} 条")
-                if r["held"]:
-                    extras.append(f"另有 {r['held']} 条等全文，本轮不发")
-                if r["suppressed"]:
-                    extras.append(f"{r['suppressed']} 条只改了少量文字，不重发")
-                if r["released"]:
-                    extras.append(f"放出上轮扣住的 {r['released']} 条")
-                extras.append(f"耗时 {r['elapsed']:.2f}s")
-                print(f"[{feed_cfg.id}] 新增 {r['new_visible']} 条"
-                      f"（{'，'.join(extras)}）-> {_short(r['path'])}")
-                if r["archived"]:
-                    print(f"    [归档] {r['archived']} 条 -> {_short(r['archive_path'])}")
+                _report_source(feed_cfg, r)
                 # 编辑、合集、补全也可能改变订阅。仅 state 变化时不唤醒下游。
                 if r["changed"]:
                     changed = True
-                    if _notify_hub(feed_cfg, cfg) and r.get("digest") and (feed_cfg.hub_url or cfg.hub_url):
-                        published[_feed_url(cfg, feed_cfg)] = r["digest"]
                     # 桌面提醒仍只报真正新增的可见内容。
                     if r["new_visible"] and (r["added"] or r["derived"] or r["released"]):
                         name = feed_cfg.title or feed_cfg.id
                         news.append(f"{name} +{r['new_visible']}")
+                publish(feed_cfg, r.get("digest"))
     except (KeyboardInterrupt, StopRequested):
         # 被 pm2 stop / Ctrl-C / kill 打断（关机、手动重跑等）：不打 traceback
         # 污染日志，但仍然走下面的清理。KeyboardInterrupt 还留着兜底 —— 信号 handler
@@ -762,6 +1005,7 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         # 中断可能来自任意一个 worker（StopRequested 作为 future 的异常返回），
         # 也可能直接打断主线程；统一在这里报一次，别漏掉。
+        interrupted = interrupted or stop.is_set()
         if interrupted:
             print("[中断] 收到停止信号，正在清理本次打开的标签页...", file=sys.stderr)
             # 先让还没开工的任务别开工，再等已经在跑的任务收尾（它们会在下一次
@@ -786,14 +1030,23 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[清理] 关闭本次打开的 {closed} 个标签页")
         for tab in left:
             print(f"[清理] 没关掉，需要手动关：{_tab_label(tab)}", file=sys.stderr)
+        publisher.shutdown(wait=True, cancel_futures=interrupted or stop.is_set())
 
-    if interrupted:
+    if interrupted or stop.is_set():
         return 130
+    for job, (delivery, digest) in publishing.items():
+        try:
+            if job.result():
+                delivery.accepted(digest)
+                published[delivery.topic] = digest
+        except Exception as exc:
+            print(f"[{delivery.feed_id}] WebSub 通知异常，下轮重试：{exc}", file=sys.stderr)
+    changed = changed or bool(published)
     # 仅当外部调用方明确指定路径时导出本轮更新标记。
     marker = os.environ.get("LOCAL_RSS_CHANGE_FILE")
     if changed and marker:
         try:
-            Path(marker).write_text(json.dumps(published), encoding="utf-8")
+            atomic_write_text(Path(marker), json.dumps(published), mode=0o600)
         except OSError as e:
             print(f"[刷新] 无法写入更新标记：{e}", file=sys.stderr)
     if changed and cfg.refresh_nnw:
@@ -814,7 +1067,67 @@ def main(argv: list[str] | None = None) -> int:
     if failed:
         line += f"；{failed} 个源失败"
     print(f"{line}（抓取总耗时 {time.monotonic() - refresh_start:.2f}s）")
+    if browser_only_failure:
+        return 3
     return 1 if failed else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    refresh_start = time.monotonic()
+    try:
+        args = _parse_args(argv)
+    except ValueError as exc:
+        print(f"参数错误：{exc}", file=sys.stderr)
+        return 2
+
+    if args.list_types:
+        for name, cls in sorted(providers.available_types().items()):
+            print(f"{name:12} {cls.description}")
+        return 0
+
+    try:
+        cfg = load_config(args.config)
+        if args.check:
+            return cmd_check(cfg, args.feeds)
+        if args.status:
+            from .status import show_status
+            return show_status(cfg, args.feeds, as_json=args.json)
+    except (OSError, ValueError) as e:
+        print(f"配置错误: {e}", file=sys.stderr)
+        return 2
+
+    if args.list:
+        for f in cfg.feeds:
+            mark = " " if f.enabled else "x"
+            print(f"[{mark}] {f.id:24} type={f.type:10} {f.title}")
+        return 0
+
+    # 归档查询：只读本地文件，不需要 WebBridge，所以放在建 bridge 之前
+    if args.archive_stats:
+        return cmd_archive_stats(cfg)
+    if args.archive_dump is not None:
+        return cmd_archive_dump(
+            cfg, args.archive_dump, limit=args.limit or 0, grep=args.grep or "", as_json=args.json
+        )
+
+    if args.clean:
+        with _stop_signals() as stop:
+            return cmd_clean(cfg, stop)
+
+    try:
+        feeds = cfg.enabled_feeds(args.feeds)
+    except ValueError as e:
+        print(f"参数错误: {e}", file=sys.stderr)
+        return 2
+
+    if not feeds:
+        print("没有需要处理的源。", file=sys.stderr)
+        return 1
+
+    if args.ping:
+        return cmd_ping(cfg, feeds)
+    with _stop_signals() as stop:
+        return _refresh(cfg, feeds, stop, refresh_start, force=args.force, keep_tabs=args.keep_tabs)
 
 
 if __name__ == "__main__":

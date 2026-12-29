@@ -98,7 +98,9 @@ const streamPath = '/stream/@@bvid@@@@query@@'
 const preloadPath = '/preload/@@bvid@@@@query@@'
 const alternate = document.body.dataset.macOrigin
 let mediaOrigin = ''
-let startupTimer
+let stallTimer
+let playAttempt = 0
+let pausedByUser = false
 // iPad 可使用桌面 UA，因此还要检查触控能力。探测不阻塞用户点击。
 if (alternate && navigator.platform === 'MacIntel' && !navigator.maxTouchPoints) {
   fetch(alternate + streamPath, {method: 'HEAD', cache: 'no-store', credentials: 'omit'})
@@ -120,7 +122,7 @@ function stopWarmup() {
 }
 function scheduleWarmup() {
   clearTimeout(warmTimer)
-  if (!visible || document.hidden || navigator.connection?.saveData) return
+  if (!visible || document.hidden || navigator.connection?.saveData || video.hasAttribute('src')) return
   warmTimer = setTimeout(() => {
     stopWarmup()
     const target = mediaOrigin
@@ -137,20 +139,34 @@ if (observer) {
   observer.observe(stage)
   document.addEventListener('visibilitychange', scheduleWarmup)
 }
-function fallback() {
-  clearTimeout(startupTimer)
-  const position = video.currentTime
-  mediaOrigin = ''
-  video.removeAttribute('crossorigin')
-  video.src = streamPath
-  if (position > 0) video.currentTime = position
-  setSpeed(speed)
-  play()
+function stopWatching() {
+  clearTimeout(stallTimer)
+  stallTimer = undefined
 }
-function failed() {
-  if (mediaOrigin) return fallback()
+// 起播、拖动进度以及播放中断都可能只收到 waiting 而没有 error。
+// 重复的等待事件不重置倒计时，暂停和正常播放则立刻取消。
+function watchMac() {
+  if (!mediaOrigin || stallTimer !== undefined || video.paused || video.ended) return
+  const position = video.currentTime
+  stallTimer = setTimeout(() => {
+    stopWatching()
+    if (mediaOrigin && !video.paused && !video.ended &&
+        (video.readyState < 3 || video.currentTime === position)) fallback()
+  }, 4500)
+}
+function fallback() {
+  mediaOrigin = ''
+  loadAndPlay()
+}
+function failed(error) {
+  stopWatching()
+  const needsClick = error?.name === 'NotAllowedError'
+  if (mediaOrigin && !needsClick) {
+    if (!pausedByUser) return fallback()
+    mediaOrigin = ''
+  }
   notice.hidden = false
-  notice.querySelector('span').textContent = ({
+  notice.querySelector('span').textContent = needsClick ? '请点击按钮继续播放' : ({
     2: '视频传输中断',
     3: '无法解码这段视频',
     4: '未能加载可播放的视频'
@@ -159,45 +175,59 @@ function failed() {
   rates.hidden = true
 }
 function play() {
-  const src = video.src
+  pausedByUser = false
+  const attempt = ++playAttempt
   video.play().catch(e => {
-    if (e.name !== 'AbortError' && video.src === src) failed()
+    if (e.name !== 'AbortError' && playAttempt === attempt) failed(e)
   })
 }
+function loadAndPlay() {
+  stopWatching()
+  stopWarmup()
+  const position = video.currentTime
+  if (mediaOrigin) video.crossOrigin = 'anonymous'
+  else video.removeAttribute('crossorigin')
+  video.src = mediaOrigin + streamPath
+  if (position > 0) video.currentTime = position
+  setSpeed(speed)
+  notice.hidden = true
+  rates.hidden = false
+  start.hidden = true
+  video.controls = true
+  play()
+}
 function toggle() {
-  if (!video.paused) return video.pause()
-  if (!video.hasAttribute('src')) {
-    stopWarmup()
-    if (mediaOrigin) {
-      video.crossOrigin = 'anonymous'
-      startupTimer = setTimeout(() => {
-        if (mediaOrigin && !video.paused && !video.currentTime) fallback()
-      }, 4500)
-    }
-    video.src = mediaOrigin + streamPath
-    setSpeed(speed)
-    start.hidden = true
-    video.controls = true
+  if (!notice.hidden || !video.hasAttribute('src')) return loadAndPlay()
+  if (!video.paused) {
+    pausedByUser = true
+    return video.pause()
   }
   play()
 }
 start.onclick = toggle
-document.querySelector('#retry').onclick = () => {
-  const position = video.currentTime
-  notice.hidden = true
-  rates.hidden = false
-  video.load()
-  if (position > 0) video.currentTime = position
-  toggle()
-}
+document.querySelector('#retry').onclick = loadAndPlay
 video.addEventListener('loadedmetadata', () => setSpeed(speed))
-video.addEventListener('ratechange', () => indicate(video.playbackRate))
+video.addEventListener('ratechange', () => {
+  if (video.readyState && video.playbackRate > 0) speed = video.playbackRate
+  indicate(video.playbackRate)
+})
 video.addEventListener('error', () => { if (video.error) failed() })
+video.addEventListener('play', () => {
+  pausedByUser = false
+  watchMac()
+})
+video.addEventListener('waiting', watchMac)
+video.addEventListener('stalled', () => { if (video.readyState < 3) watchMac() })
 video.addEventListener('playing', () => {
-  clearTimeout(startupTimer)
+  stopWatching()
   showRates()
 })
-video.addEventListener('pause', showRates)
+video.addEventListener('pause', () => {
+  // 媒体错误也可能导致浏览器暂停，只有用户暂停才需要等下一次点击。
+  if (video.paused && !video.error) pausedByUser = true
+  stopWatching()
+  showRates()
+})
 stage.addEventListener('pointermove', showRates)
 stage.addEventListener('touchstart', showRates, {passive:true})
 document.addEventListener('keydown', e => {

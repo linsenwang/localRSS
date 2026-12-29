@@ -23,6 +23,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from html.parser import HTMLParser
@@ -562,7 +563,7 @@ class WechatMpProvider(Provider):
         names: dict[str, str] = {}
         contact = db_dir / "contact" / "contact.db"
         if contact.exists():
-            with sqlite3.connect(f"file:{contact}?mode=ro", uri=True) as con:
+            with closing(sqlite3.connect(f"file:{contact}?mode=ro", uri=True)) as con:
                 for username, nick in con.execute(
                     "select username, nick_name from contact"
                     " where substr(username, 1, 3) = 'gh_'"
@@ -571,7 +572,7 @@ class WechatMpProvider(Provider):
 
         session = db_dir / "session" / "session.db"
         if session.exists():
-            with sqlite3.connect(f"file:{session}?mode=ro", uri=True) as con:
+            with closing(sqlite3.connect(f"file:{session}?mode=ro", uri=True)) as con:
                 for (username,) in con.execute(
                     "select user_name from Name2Id"
                     " where substr(user_name, 1, 3) = 'gh_'"
@@ -586,13 +587,12 @@ class WechatMpProvider(Provider):
             return set()
         out = set()
         try:
-            con = sqlite3.connect(f"file:{session}?mode=ro", uri=True)
-            rows = con.execute(
-                "select username, summary from SessionTable where summary is not null"
-                " and (username in ('brandsessionholder','brandservicesessionholder')"
-                " or username like 'gh_%')"
-            ).fetchall()
-            con.close()
+            with closing(sqlite3.connect(f"file:{session}?mode=ro", uri=True)) as con:
+                rows = con.execute(
+                    "select username, summary from SessionTable where summary is not null"
+                    " and (username in ('brandsessionholder','brandservicesessionholder')"
+                    " or username like 'gh_%')"
+                ).fetchall()
         except sqlite3.Error:
             return set()
         for user, summary in rows:
@@ -720,11 +720,10 @@ class WechatMpProvider(Provider):
         found = []
         for db in sorted(cache_dir.glob("*.db")):
             try:
-                con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-                rows = con.execute(
-                    "select url, real_url, share_data from share_data_table"
-                ).fetchall()
-                con.close()
+                with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as con:
+                    rows = con.execute(
+                        "select url, real_url, share_data from share_data_table"
+                    ).fetchall()
             except sqlite3.Error:
                 continue
             for url, real_url, blob in rows:
@@ -800,7 +799,7 @@ class WechatMpProvider(Provider):
         seed_users = set(subscribed.values()) if use_albums else set()
         older_links = []
         for db_path in sorted(message_dir.glob("biz_message_*.db")):
-            with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as con:
+            with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as con:
                 tables = [
                     r[0]
                     for r in con.execute(

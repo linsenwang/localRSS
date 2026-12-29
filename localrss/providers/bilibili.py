@@ -9,15 +9,21 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
 import re
 import sys
+import time
 from dataclasses import replace
 from datetime import datetime
+from itertools import islice
 from pathlib import Path
+from urllib.parse import quote
 
-from ..bili_video import BV, VIDEO_CARD_RE as _VIDEO_CARD_RE, VIDEO_URL, read_player_key, video_token
-from ..bridge import Bridge
+from ..bili_video import (
+    BV, VIDEO_CARD_RE as _VIDEO_CARD_RE, VIDEO_URL, read_player_key, valid_player_origin, video_token,
+)
+from ..bridge import Bridge, BridgeError
 from ..models import Item, sort_key
 from . import register
 from .base import Provider
@@ -57,8 +63,11 @@ PLAYER_STYLES = {
 # 在页面里把接口返回的动态压成扁平结构，避免把上百 KB 的原始 JSON 搬回来。
 EXTRACT_JS = r"""
 (async () => {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 20000);
   try {
-    const r = await fetch('__URL__', { credentials: 'include' });
+    const r = await fetch('__URL__', { credentials: 'include', signal: ctrl.signal });
+    if (!r.ok) return { ok: false, status: r.status, error: 'HTTP ' + r.status };
     const j = await r.json();
     if (j.code !== 0) { return { ok: false, code: j.code, message: j.message }; }
     const d = j.data || {};
@@ -66,6 +75,8 @@ EXTRACT_JS = r"""
     return { ok: true, has_more: !!d.has_more, offset: d.offset || null, items: out };
   } catch (e) {
     return { ok: false, error: String(e) };
+  } finally {
+    clearTimeout(timer);
   }
 
   function pack(x) {
@@ -161,8 +172,10 @@ OPUS_TYPES = {"DYNAMIC_TYPE_DRAW", "DYNAMIC_TYPE_ARTICLE"}
 
 FULLTEXT_JS = r"""
 (async () => {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 20000);
   try {
-    const r = await fetch('__URL__', { credentials: 'include' });
+    const r = await fetch('__URL__', { credentials: 'include', signal: ctrl.signal });
     if (!r.ok) return { ok: false, status: r.status, error: 'HTTP ' + r.status };
     const html = await r.text();
     const doc = new DOMParser().parseFromString(html, 'text/html');
@@ -173,6 +186,8 @@ FULLTEXT_JS = r"""
     return { ok: true, status: r.status, html: el.innerHTML };
   } catch (e) {
     return { ok: false, error: String(e) };
+  } finally {
+    clearTimeout(timer);
   }
 })()
 """
@@ -185,6 +200,21 @@ def _text_of_html(s: str) -> str:
     只有字能对上。
     """
     return re.sub(r"\s+", "", html.unescape(re.sub(r"<[^>]+>", "", s or "")))
+
+
+def _same_source(old: Item, fresh: Item) -> bool:
+    """比较补全文、加头像和播放器之前的正文，包含转发语和引用的原文。"""
+    previous = old.extra.get("source_text_hash")
+    if previous:
+        return previous == fresh.extra.get("source_text_hash")
+    # 旧版 state 没存指纹。不要因为升级就重新请求所有已补全的 opus。
+    if old.title != fresh.title:
+        return False
+    text = _text_of_html(fresh.content).replace("[图片]", "")
+    known = _text_of_html(old.content)
+    if old.extra.get("content_locked") and _truncated_para(fresh):
+        return all(part in known for part in text.split("...") if part)
+    return text == known
 
 
 def _drop_empty_styles(s: str) -> str:
@@ -220,6 +250,7 @@ def _truncated_para(item: Item) -> tuple[re.Match, str] | None:
     """
     content = item.content or ""
     link = ""
+    quoted = content.find("<blockquote>")
     for m in _PARA_RE.finditer(content):
         hrefs = _OPUS_HREF_RE.findall(m.group(1))
         if hrefs:
@@ -228,9 +259,11 @@ def _truncated_para(item: Item) -> tuple[re.Match, str] | None:
             continue
         if link:
             return m, link
+        if quoted >= 0 and m.start() > quoted and item.extra.get("orig_opus_id"):
+            return m, OPUS_URL + quote(item.extra["orig_opus_id"], safe="")
         if item.extra.get("type") in OPUS_TYPES:
-            return m, OPUS_URL + item.id.split(":", 1)[-1]
-        return None
+            return m, OPUS_URL + quote(item.id.split(":", 1)[-1], safe="")
+        # 作者自己的转发语也可能以省略号结尾，继续检查引用中的原文。
     return None
 
 
@@ -245,6 +278,15 @@ def _abs_url(u: str) -> str:
         # 阅读器页面多半是 https，http 图片会被浏览器当混合内容拦掉
         return "https://" + u[len("http://"):]
     return u
+
+
+def _published(ts) -> datetime | None:
+    """接口正常返回 Unix 秒。坏时间戳不应让同页其他动态或通知一起丢失。"""
+    try:
+        seconds = int(ts or 0)
+        return datetime.fromtimestamp(seconds) if seconds else None
+    except (TypeError, ValueError, OSError, OverflowError):
+        return None
 
 
 def _img_tag(url: str) -> str:
@@ -415,6 +457,42 @@ def _is_meaningful(o: dict) -> bool:
     return _is_meaningful(o["orig"]) if o.get("orig") else False
 
 
+def _page_rows(rows: list, boundary: dict) -> tuple[dict[str, dict], bool]:
+    """保留本页各动态的首个副本，补查时只取旧边界之后的动态。"""
+    selected = {}
+    reached = False
+    until = boundary.get("until", 0)
+    for row in rows:
+        if not isinstance(row, dict) or not row.get("id") or not _is_meaningful(row):
+            continue
+        item_id = f"bilibili:{row['id']}"
+        if boundary:
+            # 旧 ID 可能已被删除或滚出 state，同一秒发布的动态仍按 ID 判断。
+            published = _published(row.get("ts"))
+            stamp = published.timestamp() if published else None
+            if item_id == boundary["id"] or (stamp is not None and stamp < until):
+                reached = True
+                # 旧记录可能没有时间，本页再次见到该 ID 时优先使用它的时间。
+                if not until and stamp:
+                    until = stamp
+                continue
+            if reached:
+                # 老动态也可能被置顶并在多页重复出现，页面后面仍有更新时不能停。
+                if not until or stamp is None or stamp <= until:
+                    continue
+                reached = False
+        selected.setdefault(item_id, row)
+    return selected, reached
+
+
+def _history_stamp(item: Item | None) -> int:
+    """旧状态的时间缺失或超出本机时间戳范围时，只按动态 ID 接续。"""
+    try:
+        return max(0, int(item.published.timestamp())) if item and item.published else 0
+    except (ValueError, OSError, OverflowError):
+        return 0
+
+
 def _is_image_only(o: dict) -> bool:
     """纯图动态：只有图片，没有正文，也没有视频/文章/转发等其他内容。
 
@@ -496,12 +574,13 @@ FORWARD_DYNAMIC_TYPE = "DYNAMIC_TYPE_FORWARD"
 DIGEST_DYNAMIC_TYPES = (DRAW_DYNAMIC_TYPE, FORWARD_DYNAMIC_TYPE)
 
 
-def _age_seconds(dt: datetime | None) -> float:
-    """距现在多少秒。published 是本地 naive 时间，别用 sort_key（它按 UTC 解释）。"""
-    if dt is None:
-        return 0.0
-    now = datetime.now(dt.tzinfo) if dt.tzinfo else datetime.now()
-    return (now - dt).total_seconds()
+def _oldest_age(pending: list[Item]) -> float:
+    """最早一条已经等了多久。缺少发布时间的动态按首次入队计时。"""
+    now = time.time()
+    return now - min(
+        i.published.timestamp() if i.published else i.extra.get("digest_pending_since", now)
+        for i in pending
+    )
 
 
 def _digested_ids(items: list[Item]) -> set[str]:
@@ -568,6 +647,7 @@ def _build_digest(batch: list[Item], show_avatar: bool) -> Item:
         # 成员自己留个标记：万一条目被 history 裁掉、成员还在窗口里，
         # 下一轮认得出它已经进过合集，不会拿它再合成一条「单条合集」。
         i.extra["digest_member"] = True
+        i.extra.pop("held", None)  # 成员的全文已经随合集发出，不再单独等待
     return Item(
         id=f"bilibili:imgdigest:{local}",
         title=_digest_title(batch),
@@ -593,7 +673,7 @@ def _content_html(o: dict) -> str:
         title = _esc(a.get("title", ""))
         # 合集更新和普通投稿一样是个视频卡片，只是正文里那行说明不同
         label = "合集更新" if o.get("season") else "投稿视频"
-        parts.append(f'<p>{label}：<a href="{link}">{title}</a></p>' if link
+        parts.append(f'<p>{label}：<a href="{_esc(link)}">{title}</a></p>' if link
                      else f"<p>{label}：{title}</p>")
         if a.get("desc"):
             parts.append(f"<p>{_text_html(a['desc'])}</p>")
@@ -607,7 +687,7 @@ def _content_html(o: dict) -> str:
         a = o["article"]
         link = _abs_url(a.get("jump", ""))
         title = _esc(a.get("title", ""))
-        parts.append(f'<p>文章：<a href="{link}">{title}</a></p>' if link
+        parts.append(f'<p>文章：<a href="{_esc(link)}">{title}</a></p>' if link
                      else f"<p>文章：{title}</p>")
         if a.get("desc"):
             parts.append(f"<p>{_text_html(a['desc'])}</p>")
@@ -618,7 +698,7 @@ def _content_html(o: dict) -> str:
         if a.get("title"):
             link = _abs_url(a.get("jump", ""))
             title = _esc(a["title"])
-            parts.append(f'<p><a href="{link}">{title}</a></p>' if link else f"<p>{title}</p>")
+            parts.append(f'<p><a href="{_esc(link)}">{title}</a></p>' if link else f"<p>{title}</p>")
         if a.get("summary"):
             parts.append(f"<p>{_text_html(a['summary'])}</p>")
         parts.extend(f"<p>{_img_tag(p)}</p>" for p in a.get("pics") or [])
@@ -628,7 +708,7 @@ def _content_html(o: dict) -> str:
         link = _abs_url(a.get("jump", ""))
         title = _esc(a.get("title", ""))
         if title:
-            parts.append(f'<p><a href="{link}">{title}</a></p>' if link else f"<p>{title}</p>")
+            parts.append(f'<p><a href="{_esc(link)}">{title}</a></p>' if link else f"<p>{title}</p>")
         if a.get("desc"):
             parts.append(f"<p>{_text_html(a['desc'])}</p>")
         if a.get("cover"):
@@ -686,61 +766,197 @@ class BilibiliProvider(Provider):
     lightweight_url = BILIBILI_LIGHT_URL
     description = "B 站动态（关注动态 / UP 主空间）"
 
+    def __init__(self, options=None, common=None):
+        super().__init__(options, common)
+        # Store 合并时会用上轮锁定的全文覆盖摘要。保留本轮未合并的版本，
+        # 仅当源文本真的编辑过时取回摘要，以它为准重新匹配全文。
+        self._incoming: dict[str, Item] = {}
+        self._gap_update: dict | None = None
+        self._force_cursor: tuple[int, str] | None = None
+
+    def _space_uid(self) -> str:
+        mode = self.opt("mode", "feed")
+        if mode == "feed":
+            return ""
+        if mode != "space":
+            raise ValueError("bilibili: options.mode 需要是 feed 或 space")
+        uid = str(self.require("uid")).strip()
+        if not re.fullmatch(r"[1-9][0-9]*", uid):
+            raise ValueError("bilibili: options.uid 需要是正整数")
+        return uid
+
+    def _player_origin(self) -> str:
+        origin = str(self.opt("player_origin", "")).rstrip("/")
+        if not valid_player_origin(origin):
+            raise ValueError("player_origin 需配置 Tailscale Serve 的 HTTPS 地址")
+        return origin
+
+    def validate_options(self) -> None:
+        self._space_uid()
+        if _player_style(self.opt("embed_player", "mobile")) == "self_hosted":
+            self._player_origin()
+
     def page_url(self) -> str:
-        if self.opt("mode", "feed") == "space":
-            return f"https://space.bilibili.com/{self.require('uid')}/dynamic"
-        return "https://t.bilibili.com/"
+        uid = self._space_uid()
+        return f"https://space.bilibili.com/{uid}/dynamic" if uid else "https://t.bilibili.com/"
 
     def _page_url(self, page: int, offset: str | None) -> str:
-        if self.opt("mode", "feed") == "space":
-            url = f"{API_SPACE}?host_mid={self.require('uid')}&timezone_offset=-480&{OPUS_FEATURES}"
-            if offset:
-                url += f"&offset={offset}"
-            return url
-        url = f"{API_FEED}?timezone_offset=-480&type=all&page={page}&{OPUS_FEATURES}"
+        if uid := self._space_uid():
+            url = f"{API_SPACE}?host_mid={uid}&timezone_offset=-480&{OPUS_FEATURES}"
+        else:
+            url = f"{API_FEED}?timezone_offset=-480&type=all&page={page}&{OPUS_FEATURES}"
         if offset:
-            url += f"&offset={offset}"
+            url += "&offset=" + quote(offset, safe="")
         return url
 
+    def _saved_gap(self, marker: Item | None) -> dict:
+        gap = marker.extra.get("scan_gap") if marker else None
+        if not (isinstance(gap, dict) and gap.get("uid") == self._space_uid()
+                and type(gap.get("until")) is int and gap["until"] >= 0
+                and isinstance(gap.get("id"), str) and gap["id"].startswith("bilibili:")):
+            return {}
+        if (isinstance(gap.get("offset"), str) and gap["offset"]
+                and type(gap.get("page")) is int and gap["page"] > 1):
+            return gap
+        # 游标损坏仍可保留边界，从本轮首页自然翻页重新取得游标。
+        return {key: gap[key] for key in ("uid", "until", "id")}
+
     def fetch(self, bridge: Bridge, known_ids: set[str]) -> list[Item]:
+        self._incoming.clear()
+        self._gap_update = None
+        self._force_cursor = None
         max_pages = int(self.opt("max_pages", 3))
         items: list[Item] = []
+        history = [i for i in self.previous_items
+                   if i.id in known_ids and i.extra.get("kind") != IMAGE_DIGEST_KIND]
+        head = history[0] if history else None
+        # 强刷可能带回新头条，未完成的游标仍在上一次正常刷新的头条上。
+        marker = next((i for i in history if i.extra.get("scan_gap")), None)
+        gap = self._saved_gap(marker)
+        until = _history_stamp(head)
+        fallback = None
+        connected = backfill = False
+        page = 1
         offset: str | None = None
+        offsets: set[str] = set()
 
-        for page in range(1, max_pages + 1):
+        for request in range(1, max_pages + 1):
+            if offset:
+                offsets.add(offset)
             code = EXTRACT_JS.replace("__URL__", self._page_url(page, offset))
             result = self._evaluate_list(bridge, code)
-            if not result or not result.get("ok"):
-                detail = (result or {}).get("message") or (result or {}).get("error") or result
+            if not isinstance(result, dict):
+                raise RuntimeError(f"B 站动态列表格式不正确（第 {page} 页）")
+            if not result.get("ok"):
+                if fallback and (result.get("code") == -400 or result.get("status") == 400):
+                    gap = fallback
+                    break
+                detail = result.get("message") or result.get("error") or result
                 raise RuntimeError(f"B 站接口返回异常（第 {page} 页）: {detail}")
 
-            raw_items = result.get("items") or []
+            raw_items = result.get("items")
+            if not isinstance(raw_items, list):
+                raise RuntimeError(f"B 站动态列表格式不正确（第 {page} 页）")
             if not raw_items:
+                if backfill and not result.get("has_more"):
+                    gap = {}
+                elif fallback:
+                    gap = fallback
+                elif head and offset and not connected and result.get("has_more"):
+                    raise RuntimeError("B 站动态翻页返回空页，尚未接上历史，保留上轮状态")
                 break
 
-            page_items = [self._to_item(o) for o in raw_items if _is_meaningful(o)]
-            items.extend(page_items)
+            # 翻页时可能遇到相同的置顶或重叠记录。保留靠前的新版本，
+            # 但仍返回已在 state 中的动态，才能刷新正文和卡片。
+            rows, reached = _page_rows(raw_items, gap if backfill else {})
+            last_id = next(reversed(rows), "")
+            unseen = [row for key, row in rows.items() if key not in self._incoming]
+            items.extend(self._to_item(row) for row in unseen)
+            if reached or not result.get("has_more"):
+                gap = {}
+                break
+            tail_stamp = _history_stamp(self._incoming.get(last_id))
+            # 窗口小于一页时，页尾可能早已滚出 state，仍可通过上轮头条衔接。
+            # 如果页尾比该头条还新，说明头条很可能被置顶，不能跳过中间页。
+            connected |= last_id in known_ids or bool(
+                head and head.id in rows and (tail_stamp == until or 0 < tail_stamp < until)
+            )
+            next_offset = str(result.get("offset") or "")
+            if fallback and (not next_offset or next_offset in offsets
+                             or (not unseen and next_offset == fallback["offset"])):
+                # 服务端忽略旧游标或原地打转，回到本次首页提供的游标。
+                gap = fallback
+                break
+            fallback = None
+            if not backfill and gap and connected:
+                # 每轮先取新动态，接上上轮头部后才把剩余页数用于补查。
+                # offset 是不透明游标，feed 接口还需要接续上次的页码。
+                if request == max_pages:
+                    break
+                page += 1
+                offset = next_offset
+                if gap.get("offset") and gap["offset"] not in offsets:
+                    if next_offset and gap["offset"] != next_offset:
+                        fallback = dict(gap, page=page, offset=next_offset)
+                    page, offset = gap["page"], gap["offset"]
+                if not offset or offset in offsets:
+                    break
+                backfill = True
+                continue
+            if not gap and rows and rows.keys() <= known_ids:
+                break
+            offset = next_offset
+            if not offset or offset in offsets:
+                if head and not connected:
+                    raise RuntimeError("B 站动态翻页游标无效，尚未接上历史，保留上轮状态")
+                break
+            page += 1
+            if request == max_pages and items:
+                if not head:
+                    # --force 抓取时看不到历史，在 postprocess 恢复旧状态后处理。
+                    self._force_cursor = (page, offset)
+                    break
+                if backfill:
+                    gap = dict(gap, page=page, offset=offset)
+                elif not connected and (max_pages > 1 or gap):
+                    # 又有一批新内容挤满窗口时从较新的缺口接着补，保留最早的边界。
+                    if not tail_stamp or tail_stamp >= until:
+                        gap = dict(gap or {"uid": self._space_uid(), "until": until, "id": head.id},
+                                   page=page, offset=offset)
 
-            # 增量：整页都已存在 → 后面不会再有新内容
-            if known_ids and page_items and all(i.id in known_ids for i in page_items):
-                break
-            if not result.get("has_more"):
-                break
-            offset = result.get("offset")
-            if not offset:
-                break
-
+        if items and (gap or marker):
+            self._gap_update = gap
+            if marker and marker.id in self._incoming:
+                self._incoming[marker.id].extra["scan_gap"] = None
+            items[0].extra["scan_gap"] = gap or None
         return items
 
+    def _place_gap(self, merged: list[Item]) -> None:
+        if self._force_cursor and self.previous_items:
+            # 强刷只接续此前未完成的缺口，不额外扩大历史范围。若新动态已
+            # 挤满强刷的全部页数，不能沿用更老的游标跳过中间这段。
+            marker = next((i for i in self.previous_items if i.extra.get("scan_gap")), None)
+            if gap := self._saved_gap(marker):
+                page, offset = self._force_cursor
+                tail = next(reversed(self._incoming.values()))
+                if all(i.id != tail.id for i in self.previous_items):
+                    gap = dict(gap, page=page, offset=offset)
+                self._gap_update = gap
+        if self._gap_update is not None:
+            # 合并后重新定位最新真实动态，避免置顶、合集或回退旧版使游标丢失。
+            for item in merged:
+                item.extra.pop("scan_gap", None)
+            head = next((i for i in merged if i.extra.get("kind") != IMAGE_DIGEST_KIND), None)
+            if head and self._gap_update:
+                head.extra["scan_gap"] = self._gap_update
+
     def _to_item(self, o: dict) -> Item:
-        ts = int(o.get("ts") or 0)
-        published = datetime.fromtimestamp(ts) if ts else None
-        return Item(
+        item = Item(
             id=f"bilibili:{o.get('id')}",
             title=_title(o),
             link=DYNAMIC_URL + str(o.get("id", "")),
             author=o.get("name", ""),
-            published=published,
+            published=_published(o.get("ts")),
             content=_content_html(o),
             extra={
                 "type": o.get("type", ""),
@@ -751,6 +967,16 @@ class BilibiliProvider(Provider):
                 "image_only": _is_image_only(o),
             },
         )
+        # 无标题的转发原文没有 <a href="/opus/…">，不能用转发本身的动态号补全文。
+        orig = o.get("orig") or {}
+        if (orig.get("type") in OPUS_TYPES and orig.get("id")
+                and _dynamic_text(orig).rstrip().endswith("...")):
+            item.extra["orig_opus_id"] = str(orig["id"])
+        # 链接和图片 CDN 主机变化不会误触发全文重抓，保留正文里的空格和换行。
+        text = html.unescape(re.sub(r"<[^>]+>", "\n", item.content))
+        item.extra["source_text_hash"] = hashlib.sha256(text.encode()).hexdigest()
+        self._incoming[item.id] = item
+        return item
 
     def _digest_max_age_s(self) -> float:
         """图片动态攒不满 size 时的兜底有效期（小时），0 = 不兜底（一直攒着）。"""
@@ -759,6 +985,43 @@ class BilibiliProvider(Provider):
         except (TypeError, ValueError):
             hours = 24.0
         return max(0.0, hours) * 3600
+
+    def _digest_size(self) -> int:
+        try:
+            return max(0, int(self.opt("image_digest_size", 0)))
+        except (TypeError, ValueError, OverflowError):
+            return 0
+
+    def trim_history(self, items: list[Item], limit: int) -> list[Item]:
+        """尚未发出的合集队列最多额外保留 size - 1 条，防止被新动态挤掉。"""
+        size = self._digest_size()
+        if len(items) <= limit:
+            return items
+        if not size:
+            # 先合并旧记录再按时间稳定排序时，同秒或都缺时间的旧头条会一直
+            # 占住小窗口。只有裁剪处时间并列时，才参考接口本身从新到旧的顺序。
+            if self._incoming and sort_key(items[limit - 1]) == sort_key(items[limit]):
+                order = {key: n for n, key in enumerate(self._incoming)}
+                items = sorted(items, key=lambda i: (-sort_key(i), order.get(i.id, len(order))))
+            return items[:limit]
+        window = []
+        kept = set()
+        slots = size - 1
+        for item in items:
+            # 同秒发布或缺失时间时，排序会把已有成员放在新动态前面。
+            # 已排队的成员不能占掉新动态的位置，否则队列永远攒不满。
+            if slots and "digest_pending_since" in item.extra:
+                window.append(item)
+                slots -= 1
+            elif len(kept) < limit:
+                window.append(item)
+                kept.add(item.id)
+            elif (item.extra.get("kind") == IMAGE_DIGEST_KIND
+                  and kept.intersection(item.extra.get("digest_ids") or [])):
+                # 合集与最新成员同一时间。如果裁剪线刚好落在二者之间，
+                # 只留已隐藏的成员会让这篇合集在下一次无变化刷新时消失。
+                window.append(item)
+        return window
 
     def _apply_image_digest(
         self, items: list[Item], size: int, max_age_s: float, show_avatar: bool
@@ -775,33 +1038,28 @@ class BilibiliProvider(Provider):
           「动态合集」里孤零零一条；
         - 第四个返回值是发完这批之后还在攒的那些，调用方用来报告队列状态。
         """
-        digested = _digested_ids(items)
-        for i in items:
-            # 老合集（这个标记是后加的）也把成员认出来，见 _build_digest。
-            if i.id in digested:
-                i.extra["digest_member"] = True
         image_items = [i for i in items if _item_is_digestable(i)]
         alone = [i for i in image_items if i.extra.get("digest_alone")]
         visible = [i for i in items if not _item_is_digestable(i)] + alone
         pending = sorted(
             (
                 i for i in image_items
-                if i.id not in digested
-                and not i.extra.get("digest_member")
+                if not i.extra.get("digest_member")
                 and not i.extra.get("digest_alone")
             ),
             key=sort_key,
         )
 
-        new: list[Item] = []
-        while len(pending) >= size:
-            batch, pending = pending[:size], pending[size:]
-            new.append(_build_digest(batch, show_avatar))
+        end = len(pending) // size * size
+        new = [_build_digest(pending[n:n + size], show_avatar) for n in range(0, end, size)]
+        pending = pending[end:]
         lone: list[Item] = []
-        if pending and max_age_s > 0 and _age_seconds(pending[0].published) >= max_age_s:
+        if pending and max_age_s > 0 and _oldest_age(pending) >= max_age_s:
             if len(pending) == 1:
                 # 一条不值得叫「合集」：按普通单条发出去，下轮不再当成在攒的。
                 pending[0].extra["digest_alone"] = True
+                if "digest_pending_since" in pending[0].extra:
+                    pending[0].extra["held"] = True  # CLI 将本次首次发布计为新增
                 lone.append(pending[0])
                 visible.append(pending[0])
             else:
@@ -812,87 +1070,163 @@ class BilibiliProvider(Provider):
 
     # ---------- 全文 ----------
 
-    def _enrich_fulltext(self, items: list[Item], bridge: Bridge) -> list[Item]:
-        """把被平台截断的正文补成全文。
+    def _filter_dynamics(self, items: list[Item], bridge: Bridge) -> list[Item]:
+        items = super().postprocess(items, bridge)
+        if self.opt("filter_self_repost", True):
+            items = self.drop_unless(
+                items, lambda i: not _item_is_self_repost(i), "转发自本人（filter_self_repost）"
+            )
+        return items
 
-        只换掉那一**段**被截断的段落：标题链接、图片、转发包装都原样留着。图片继续
-        用接口给的那几张 —— opus 页的 HTML 里反而不带图（实测那篇 2774 字的文章，
-        正文里一张 img 都没有，图片是客户端再插进来的），所以别拿页面正文去覆盖图片。
+    def _prepare_edits(self, items: list[Item], grouped: bool) -> dict[str, Item]:
+        """同一动态换了正文就重新补全。返回更新失败时可继续发布的旧版本。"""
+        previous = {i.id: i for i in self.previous_items}
+        fallback = {}
+        for index, item in enumerate(items):
+            old = previous.get(item.id)
+            if not old:
+                continue
+            pending = item.extra.pop("edit_retry", None)
+            fresh = self._incoming.get(item.id)
+            # 上次没补上，动态可能已不在这轮的增量页中，仍要继续处理。
+            if fresh is None and Item.valid_record(pending) and pending["id"] == item.id:
+                fresh = Item.from_dict(pending)
+            if fresh is None or _same_source(old, fresh):
+                continue
 
-        每条只补一次（extra.fulltext），补完顺手打上 content_locked：否则下一轮
-        Store.merge 会用重新渲染出来的摘要把正文盖回去。
+            candidate = fresh.detached()
+            candidate.extra.pop("scan_gap", None)
+            if not old.extra.get("held") and "digest_pending_since" not in old.extra:
+                snapshot = old.detached()
+                snapshot.extra["edit_retry"] = candidate.to_dict()
+                if grouped and item.extra.get("digest_member"):
+                    # 已发布的合集是快照。保持成员与已有合集一致，不反复补全文，
+                    # 关闭合集后仍可恢复编辑过的新版本。
+                    snapshot.extra["digest_member"] = True
+                    items[index] = snapshot
+                    continue
+                fallback[item.id] = snapshot
+            # 只清理上一版的全文缓存，保留 GUID、单发标记和合集排队时间。
+            for key in ("fulltext", "content_locked", "orig_opus_id"):
+                item.extra.pop(key, None)
+            candidate.extra = {**item.extra, **candidate.extra}
+            items[index] = candidate
+        return fallback
+
+    def _enrich_fulltext(
+        self, items: list[Item], bridge: Bridge, *, skip_members: bool = False,
+        fallback: dict[str, Item] | None = None,
+    ) -> list[Item]:
+        """同篇 opus 的多个转发只请求一次，逐条核对摘要，只替换截断的段落。
+
+        还在重试的条目必须在合成前扣下。合集内容一经发布就不会重新生成，
+        此时把半截摘要放进去，以后即使成员自己补全了也无法更新阅读器。
         """
         budget = int(self.opt("max_fulltext_per_run", 30))
-        todo: list[tuple[Item, re.Match, str]] = []
+        if budget <= 0:
+            return items
+        todo: dict[str, list[tuple[Item, re.Match]]] = {}
         for item in items:
             if item.extra.get("fulltext") or item.extra.get("kind"):
-                # kind = 图片合集：那是好多条动态拼出来的，正文里可能有好几段 opus
+                continue
+            if skip_members and item.extra.get("digest_member"):
                 continue
             found = _truncated_para(item)
             if found:
-                todo.append((item, found[0], found[1]))
-        if budget <= 0 or not todo:
+                para, url = found
+                todo.setdefault(url, []).append((item, para))
+        if not todo:
             return items
 
         total = min(len(todo), budget)
         print(f"    [全文] 待补 {len(todo)} 篇，本次最多处理 {total} 篇")
-        for n, (item, para, url) in enumerate(todo[:budget], 1):
-            result = bridge.evaluate(FULLTEXT_JS.replace("__URL__", url)) or {}
-            if not result.get("ok"):
-                detail = result.get("error") or result
-                print(f"    [全文] 失败 {url}: {detail}", file=sys.stderr)
-                if not result.get("status"):
-                    continue  # 连响应都没拿到（网络/风控），留着下轮重试
-                item.extra["fulltext"] = True  # 页面在，但没内容 —— 别再每轮重试
-                got = f"取不到（{detail}）"
-            else:
-                body = _clean_opus_html(result.get("html") or "")
-                # 摘要里用 `[图片]` 占位（那个位置在正文里是图），页面正文里没有这个
-                # 标记、图片本身也不在 SSR 的 HTML 里，所以比对前先把它去掉。
-                head = _text_of_html(para.group(1)).replace("[图片]", "")
-                head = head[:-3] if head.endswith("...") else head
-                if body and head and _text_of_html(body).startswith(head[:80]):
-                    # 整段替换（body 本身就是一串 <p>，不能再套一层）
-                    item.content = (item.content[:para.start()] + body
-                                    + item.content[para.end():])
+        for n, (url, rows) in enumerate(islice(todo.items(), budget), 1):
+            try:
+                result = bridge.evaluate(FULLTEXT_JS.replace("__URL__", url))
+            except BridgeError as exc:
+                print(f"    [全文] WebBridge 不可用，余下的留待下轮：{exc}", file=sys.stderr)
+                break
+            if not isinstance(result, dict) or not result.get("ok"):
+                detail = result.get("error") if isinstance(result, dict) else None
+                print(f"    [全文] 失败 {url}: {detail or result}", file=sys.stderr)
+                # 页面确实没有正文或已经删除才发摘要。网络超时、限流、
+                # 服务端故障均不能说明没有全文，仍保留重试机会。
+                if isinstance(result, dict) and result.get("status") in (200, 404, 410):
+                    for item, _ in rows:
+                        item.extra["fulltext"] = True
+                continue
+            if not isinstance(result.get("html"), str):
+                print(f"    [全文] 失败 {url}: 正文格式不正确", file=sys.stderr)
+                continue
+            body = _clean_opus_html(result["html"])
+            text = _text_of_html(body)
+            for item, para in rows:
+                # 摘要在图片位置带 [图片]，页面 SSR 正文没有这个占位符。
+                head = _text_of_html(para.group(1)).replace("[图片]", "").removesuffix("...")
+                # 编辑可能只发生在摘要后半段，旧版缓存的前 80 字也会吻合。
+                prefix = head if fallback and item.id in fallback else head[:80]
+                if head and len(text) >= len(head) and text.startswith(prefix):
+                    item.content = item.content[:para.start()] + body + item.content[para.end():]
                     item.extra["fulltext"] = True
                     item.extra["content_locked"] = True
                     got = f"{len(body)} 字符"
                 else:
-                    # 不标记，下一轮还会再试：万一是选择器或比对规则的问题，改好之后
-                    # 这些条目自己就补上了（标记了就永远补不上）。
                     got = "页面正文对不上，原样保留（下轮重试）"
-            print(f"    [全文] {n}/{total} {item.id} ({got})")
+                print(f"    [全文] {n}/{total} {item.id} ({got})")
+
+        hidden = set()
+        for rows in todo.values():
+            for item, _ in rows:
+                if fallback and item.id in fallback and not item.extra.get("content_locked"):
+                    # 未拿到编辑版的完整正文，标题和正文一起回退。下次继续尝试，
+                    # 不把已发布文章从 RSS 撤下，也不把编辑当成新条目提醒。
+                    old = fallback[item.id]
+                    item.title, item.link, item.author = old.title, old.link, old.author
+                    item.published, item.content, item.extra = old.published, old.content, old.extra
+                    # 新稿通过筛选并不代表旧稿也符合当前规则。
+                    if not self._filter_dynamics([item], bridge):
+                        hidden.add(item.id)
+                elif not item.extra.get("fulltext"):
+                    item.extra["held"] = True
+                    self.held_ids.add(item.id)
+        if self.held_ids:
+            print(f"    [全文] {len(self.held_ids)} 条正文还是截断的，本轮先不发（补上再发）")
+        if hidden or self.held_ids:
+            hidden.update(self.held_ids)
+            return [i for i in items if i.id not in hidden]
         return items
 
     def absorbed_ids(self, items: list[Item]) -> set[str]:
         """合集成员的正文已经在合集条目里了，它们滚出窗口时不用再单独归档一份。"""
         # digest_member 是为了「合集被裁掉、成员还在」的情况：内容已经在（归档里的）
         # 合集条目中，这里也不该再单独归档一份。
-        return _digested_ids(items) | {
-            i.id for i in items if i.extra.get("digest_member")
+        # 这轮滚出窗口的成员已经不在 items 里，必须从上一轮快照认出来。
+        return _digested_ids(items) | _digested_ids(self.previous_items) | {
+            i.id for batch in (self.previous_items, items) for i in batch
+            if i.extra.get("digest_member")
         }
 
     def postprocess(self, items: list[Item], bridge: Bridge) -> list[Item]:
         # items 是 cli 之后要落盘的那个列表（store.save(merged)），
         # 新建的合集必须留在里面，否则下次运行看不到 digest_ids，同一批图片会被重复合成。
         merged = items
-        items = super().postprocess(items, bridge)
-        if self.opt("filter_self_repost", True):
-            items = self.drop_unless(
-                items, lambda i: not _item_is_self_repost(i), "转发自本人（filter_self_repost）"
-            )
+        digest_size = self._digest_size()
+        if digest_size:
+            # 老合集还没写 digest_member。已发布的成员无需再补全文或参与分批。
+            digested = _digested_ids(merged)
+            for item in merged:
+                if item.id in digested:
+                    item.extra["digest_member"] = True
+        fallback = self._prepare_edits(merged, bool(digest_size))
+        items = self._filter_dynamics(items, bridge)
 
-        # 补全文要放在合集之前：合集是从成员条目拼出来的，先补好，拼进去的才是全文。
+        self.held_ids.clear()
         if self.opt("fulltext", True):
-            items = self._enrich_fulltext(items, bridge)
+            items = self._enrich_fulltext(items, bridge, skip_members=bool(digest_size),
+                                          fallback=fallback)
 
         show_avatar = bool(self.opt("show_avatar", True))
-        try:
-            digest_size = int(self.opt("image_digest_size", 0) or 0)
-        except (TypeError, ValueError):
-            digest_size = 0
-
+        self.grouped_items = 0
         new_digests: list[Item] = []
         pending: list[Item] = []
         lone: list[Item] = []
@@ -907,10 +1241,20 @@ class BilibiliProvider(Provider):
                 items, lambda i: not _item_is_image_only(i), "纯图动态（filter_image_only）"
             )
 
+        # 只保留实际待发成员的排队时间。已合成、已单发或被新规则过滤的
+        # 条目不再占队列位置，下一轮可以正常滚出 history。
+        queued = {i.id for i in pending}
+        now = int(time.time())
+        for item in merged:
+            if item.id in queued:
+                item.extra.setdefault("digest_pending_since", now)
+            else:
+                item.extra.pop("digest_pending_since", None)
+
+        self.derived_items = len(new_digests)
         if new_digests:
             merged.extend(new_digests)
             merged.sort(key=sort_key, reverse=True)
-            self.derived_items += len(new_digests)
             for d in new_digests:
                 print(f"    [动态合集] 合成 {len(d.extra['digest_ids'])} 条：{d.title}")
 
@@ -932,7 +1276,7 @@ class BilibiliProvider(Provider):
             # 有在攒的才报队列：合集是「攒够才发」，有队列就该看得见；攒空时没啥可说的
             note = f"在攒 {len(pending)}/{digest_size} 条"
             note += f"（还差 {digest_size - len(pending)} 条）"
-            hours = _age_seconds(pending[0].published) / 3600
+            hours = _oldest_age(pending) / 3600
             note += f"；最旧一条 {hours:.1f}h 前"
             note += (f"，满 {max_age_s / 3600:g}h 也会照样发"
                      if max_age_s > 0 else "，不兜底（攒满才发）")
@@ -945,38 +1289,14 @@ class BilibiliProvider(Provider):
         style = _player_style(self.opt("embed_player", "mobile"))
         origin, key = "", b""
         if style == "self_hosted":
-            origin = str(self.opt("player_origin", "")).rstrip("/")
-            if not re.fullmatch(r"https://[a-z0-9.-]+\.ts\.net(:[0-9]{1,5})?", origin):
-                raise ValueError("player_origin 需配置 Tailscale Serve 的 HTTPS 地址")
+            origin = self._player_origin()
             key = read_player_key(Path(self.opt("player_key_file", "~/.config/localrss/bili-player.key")))
         for item in items:
             _apply_avatar(item, show_avatar)
             _apply_player(item, style, origin, key)
 
-        # 正文还带着被接口截断的段落（`_truncated_para` 认得出来）、而且**还在重试
-        # 队列里**的一律不发：半截正文进了阅读器就永久留在那儿（阅读器按 guid 收下，
-        # 之后我们补上全文它也不会刷新，见 README「阅读器那一侧的缓存」）。条目留在
-        # state 里接着补，补上再发。已经试过、不会再重试的（`extra.fulltext`：页面在、
-        # 可就是没正文，见 _enrich_fulltext）不在此列 —— 扣下去等不来更好的版本，
-        # 只会让这条永远不进 feed，手里那份摘要照发。
-        # 放在最后是有意的：合集（extra.kind）要照旧参与合成和记账，
-        # 不能被扣掉 —— 否则下一轮看不到 digest_ids，同一批图片会被重复合成。
-        if self.opt("fulltext", True) and int(self.opt("max_fulltext_per_run", 30)) > 0:
-            self.held_ids = {
-                i.id for i in items
-                if not i.extra.get("kind")
-                and not i.extra.get("fulltext")
-                and _truncated_para(i) is not None
-            }
-            # 「扣过没」跟着条目存进 state：下一轮补上全文真的发出去时，cli 靠它
-            # 通知 hub、并把这个源计进「新增」（见 cli._run_feed）。
-            for item in items:
-                if item.id in self.held_ids:
-                    item.extra["held"] = True
-            if self.held_ids:
-                items = [i for i in items if i.id not in self.held_ids]
-                print(f"    [全文] {len(self.held_ids)} 条正文还是截断的，"
-                      f"本轮先不发（补上再发）")
+        self._place_gap(merged)
+
         # 只在 RSS 输出时排版，旧合集也能生效。state 保留原图段落供过滤、合成和归档。
         visible = sorted(items, key=sort_key, reverse=True)
         for index, item in enumerate(visible):

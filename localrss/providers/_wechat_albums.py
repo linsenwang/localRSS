@@ -8,6 +8,7 @@ import re
 import sqlite3
 import sys
 import time
+from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit
@@ -20,7 +21,7 @@ def subscriptions(db_dir: Path, allowed: set[str]) -> dict[str, str]:
         return {}
     result = {}
     try:
-        with sqlite3.connect(f"file:{contact}?mode=ro", uri=True) as con:
+        with closing(sqlite3.connect(f"file:{contact}?mode=ro", uri=True)) as con:
             for user, info in con.execute(
                 "SELECT c.username, b.brand_info FROM contact c JOIN biz_info b"
                 " ON b.username=c.username WHERE (c.local_type & 1)=1 AND b.type=0"

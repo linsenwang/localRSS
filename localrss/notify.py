@@ -41,22 +41,26 @@ def _terminal_notifier(open_app: str = "") -> str:
     # 横幅左侧使用发送应用的图标。专用副本由 tools/install_nnw_notifier.sh 安装。
     if open_app == "NetNewsWire" and _NNW_NOTIFIER.is_file():
         return str(_NNW_NOTIFIER)
-    for path in _TERMINAL_NOTIFIER_CANDIDATES:
-        if Path(path).exists():
-            return path
-    return shutil.which("terminal-notifier") or ""
+    for path in (*_TERMINAL_NOTIFIER_CANDIDATES, "terminal-notifier"):
+        if exe := shutil.which(path):
+            return exe
+    return ""
 
 
 def _run(cmd: list[str]) -> tuple[bool, str]:
     """跑命令；成功返回 (True, "")，失败返回 (False, 原因)。"""
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
-    except (OSError, subprocess.SubprocessError) as e:
-        return False, str(e)
+        # 外部工具可能原样回显通知内容，也可能输出非 UTF-8 字节。只需要退出码。
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=15)
+    except subprocess.TimeoutExpired as exc:
+        return False, f"执行超时（{exc.timeout} 秒）"
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        # 异常字符串可能包含完整命令行。参数有 NUL 时 subprocess 还会抛 ValueError。
+        return False, type(exc).__name__
 
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
-        return False, detail or f"退出码 {proc.returncode}"
+        return False, f"退出码 {proc.returncode}"
     return True, ""
 
 
@@ -82,7 +86,14 @@ def send(title: str, body: str, subtitle: str = "", open_app: str = "") -> bool:
     `open_app` 是点击通知时要打开的应用（应用名或 .app 路径，如 "NetNewsWire"）。
     只有 terminal-notifier 在的时候生效；留空 = 点击时不做事。
     """
-    exe = _terminal_notifier(open_app)
+    if not all(isinstance(arg, str) for arg in (title, body, subtitle, open_app)):
+        print("macOS 通知发送失败：参数需要是字符串", file=sys.stderr)
+        return False
+    try:
+        exe = _terminal_notifier(open_app)
+    except OSError as exc:
+        print(f"无法查找 terminal-notifier（{type(exc).__name__}），改用 osascript", file=sys.stderr)
+        exe = ""
     if exe:
         ok, detail = _send_terminal_notifier(exe, title, body, subtitle, open_app)
         if ok:
