@@ -12,6 +12,7 @@ from __future__ import annotations
 import html
 import re
 import sys
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -248,6 +249,34 @@ def _abs_url(u: str) -> str:
 
 def _img_tag(url: str) -> str:
     return f'<img src="{_esc(_abs_url(url))}">'
+
+
+# 只合并连续的原图段落，遇到正文、转发边界或合集的作者行就另起一组。
+_IMAGE_RUN_RE = re.compile(r'(?:<p><img src="https://[^"]+"></p>){2,}')
+_DYNAMIC_PHOTO_RE = re.compile(
+    r'https://i\d+\.hdslb\.com/bfs/(?:new_dyn|dynamic)/[\w-]+\.(?:jpe?g|png)', re.I
+)
+
+
+def _image_grid(match: re.Match) -> str:
+    # src 在生成段落时已转义，原样用作原图链接。带查询参数或已有变换的地址不改写。
+    urls = re.findall(r'src="([^"]+)"', match[0])
+    columns = 2 if len(urls) in (2, 4) else 3
+    width = columns * 144 + (columns - 1) * 4
+    parts = [
+        f'<div style="display:grid;grid-template-columns:repeat({columns},minmax(0,1fr));'
+        f'gap:4px;width:min(100%,{width}px);margin:0.75em 0">'
+    ]
+    for index, url in enumerate(urls, 1):
+        thumb = url + "@320w_320h_1c.webp" if _DYNAMIC_PHOTO_RE.fullmatch(url) else url
+        # NetNewsWire 会移除 aspect-ratio 并强制图片高度自适应，按格子宽度约束长图。
+        parts.append(
+            f'<a href="{url}" style="container-type:inline-size">'
+            f'<img src="{thumb}" alt="图片 {index}/{len(urls)}" loading="lazy"'
+            ' width="144" height="144" style="display:block;width:100%;height:100cqw!important;'
+            'object-fit:cover;border-radius:6px"></a>'
+        )
+    return "".join(parts) + "</div>"
 
 
 def _player_style(value) -> str:
@@ -949,4 +978,10 @@ class BilibiliProvider(Provider):
                 items = [i for i in items if i.id not in self.held_ids]
                 print(f"    [全文] {len(self.held_ids)} 条正文还是截断的，"
                       f"本轮先不发（补上再发）")
-        return sorted(items, key=sort_key, reverse=True)
+        # 只在 RSS 输出时排版，旧合集也能生效。state 保留原图段落供过滤、合成和归档。
+        visible = sorted(items, key=sort_key, reverse=True)
+        for index, item in enumerate(visible):
+            content, count = _IMAGE_RUN_RE.subn(_image_grid, item.content)
+            if count:
+                visible[index] = replace(item, content=content)
+        return visible
