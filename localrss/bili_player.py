@@ -211,12 +211,13 @@ class Mp4Source:
         return first <= last and exact_range(stream, first, last, total, require_length=require_length)
 
 
-def _fetch_source(bv: str) -> Mp4Source:
+def _fetch_source(bv: str, *, lite: bool = False) -> Mp4Source:
     info = api("web-interface/view", bv)
     rights = info.get("rights", {})
     if not isinstance(rights, dict) or rights.get("pay") or info.get("is_upower_exclusive"):
         raise ValueError("需要在 B 站观看")
-    for options in (dict(qn=64), dict(qn=32, platform="html5")):
+    html5 = dict(qn=32, platform="html5")
+    for options in ((html5,) if lite else (dict(qn=64), html5)):
         play = api("player/playurl", bv, cid=info["cid"], fnval=1, **options)
         parts = play.get("durl") or []
         if (not isinstance(parts, list) or len(parts) != 1 or not isinstance(parts[0], dict)
@@ -238,17 +239,17 @@ def _fetch_source(bv: str) -> Mp4Source:
     raise ValueError("没有可用的单段 MP4")
 
 
-# 签名地址及视频开头仅保存在服务端内存中。
+# 临时地址与视频开头只在内存中缓存，不写入订阅。
 PREFIX_BYTES = 1024 * 1024
 _lock = Lock()
-_sources: OrderedDict[tuple[str, int], Future[Mp4Source]] = OrderedDict()
+_sources: OrderedDict[tuple[str, int, bool], Future[Mp4Source]] = OrderedDict()
 _prefixes: OrderedDict[str, tuple[float, Mp4Source, bytes]] = OrderedDict()
 _warming: set[str] = set()
 
 
-def resolve(bv: str, period: int) -> Mp4Source:
+def resolve(bv: str, period: int, *, lite: bool = False) -> Mp4Source:
     """同一五分钟窗口内，预热与播放共享正在进行的解析，网络请求不占锁。"""
-    key = bv, period
+    key = bv, period, lite
     with _lock:
         pending = _sources.get(key)
         if pending is not None:
@@ -260,7 +261,7 @@ def resolve(bv: str, period: int) -> Mp4Source:
     if pending is not None:
         return pending.result()
     try:
-        source = _fetch_source(bv)
+        source = _fetch_source(bv, lite=lite)
     except BaseException as exc:
         with _lock:
             if _sources.get(key) is request:
@@ -279,13 +280,13 @@ def _clear_sources() -> None:
 resolve.cache_clear = _clear_sources  # 保留原 lru_cache 的清理接口。
 
 
-def _expire_source(bv: str, period: int, source: Mp4Source) -> None:
+def _expire_source(bv: str, period: int, source: Mp4Source, *, lite: bool = False) -> None:
     # 迟到的旧请求不能清掉已重新解析的链接和缓存。
     with _lock:
         source.expired = True
-        cached = _sources.get((bv, period))
+        cached = _sources.get((bv, period, lite))
         if cached and cached.done() and cached.result() is source:
-            del _sources[bv, period]
+            del _sources[bv, period, lite]
         if bv in _prefixes and _prefixes[bv][1] is source:
             del _prefixes[bv]
 
@@ -308,13 +309,13 @@ def _retry(bv: str, exc: Exception, can_retry: bool, *, host=None, next_mirror=F
 
 
 def open_stream(bv: str, byte_range: str, *, source: Mp4Source | None = None,
-                require_length: bool = False):
+                require_length: bool = False, lite: bool = False):
     """解析最多两次，随后从首选镜像开始取流。只尝试接口已给出的同源文件镜像。"""
     period = int(time.time() // 300)
     if source is None:
         for attempt in range(2):
             try:
-                source = resolve(bv, period)
+                source = resolve(bv, period, lite=lite)
                 break
             except (OSError, HTTPException, json.JSONDecodeError) as exc:
                 if not _retry(bv, exc, attempt == 0):
@@ -340,7 +341,7 @@ def open_stream(bv: str, byte_range: str, *, source: Mp4Source | None = None,
                           next_mirror=attempt + 1 < len(mirrors)):
                 if host and isinstance(exc, HTTPError) and exc.code in (403, 404, 410):
                     # 本次直接返回错误。下次用户重试时再向接口获取新地址。
-                    _expire_source(bv, period, source)
+                    _expire_source(bv, period, source, lite=lite)
                 raise
 
 
@@ -522,7 +523,7 @@ class Handler(BaseHTTPRequestHandler):
                 if (self.headers.get("Origin") != self.page_origin
                         or peer not in self.mac_clients or host != self.shared_https_host):
                     return self.send_error(403)
-                if not path.startswith(("/preload/", "/stream/")):
+                if not path.startswith(("/preload/", "/stream/", "/lite/")):
                     return self.send_error(404)
                 videos = {}
             else:
@@ -543,7 +544,7 @@ class Handler(BaseHTTPRequestHandler):
                 ))
             if path == "/":
                 path = "/watch/" + next(iter(videos))
-            match = re.fullmatch(rf"/(watch|embed|stream|preload)/({BV})", path)
+            match = re.fullmatch(rf"/(watch|embed|stream|preload|direct|lite)/({BV})", path)
             if not match:
                 return self.send_error(404)
             action, bv = match.groups()
@@ -563,6 +564,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_body("text/html", player_page(video, videos, action == "embed", token, origin))
             if not self.page_origin and self.headers.get("Sec-Fetch-Site") == "cross-site":
                 return self.send_error(403)
+            if action == "lite" and not token:
+                return self.send_error(403)
+            if action == "direct":
+                # 只给签名播放页返回已校验的公开 MP4 地址，不开放跨域读取。
+                if (not token or self.command != "GET" or self.headers.get("X-Player-Direct") != "1"
+                        or self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"):
+                    return self.send_error(403)
+                source = resolve(bv, int(time.time() // 300))
+                return self.send_body("application/json", json.dumps({"url": source.mirrors[0]}))
             if action == "preload":
                 if self.command != "GET" or (not self.page_origin and self.headers.get("X-Player-Preload") != "1"):
                     return self.send_error(403)
@@ -573,11 +583,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_error(416)
             if self.command == "HEAD":
                 return self.video_headers(200)
-            hit = cached_prefix(bv)
+            # 低码率文件通过独立 URL 起播，不能与普通流共享开头或续传区间。
+            lite = action == "lite"
+            hit = None if lite else cached_prefix(bv)
             if hit and self.serve_prefix(bv, byte_range, *hit):
                 return
             # 后续分段即使不与预热区间重叠，也要沿用同一份 MP4。
-            stream = open_stream(bv, byte_range, source=hit[0] if hit else None)
+            stream = open_stream(bv, byte_range, source=hit[0] if hit else None, lite=lite)
         except HTTPError as exc:
             if exc.fp is not None:
                 exc.close()

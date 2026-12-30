@@ -1,6 +1,7 @@
 """本机试播服务的离线回归测试。"""
 
 import io
+import json
 import tempfile
 import threading
 import unittest
@@ -45,11 +46,15 @@ class TrialTests(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
 
-        def request(path, method="GET"):
+        def request(path, method="GET", headers=None):
             conn = HTTPConnection("127.0.0.1", server.server_port, timeout=3)
             self.addCleanup(conn.close)
-            conn.request(method, path, headers={"Host": host})
+            conn.request(method, path, headers={"Host": host, **(headers or {})})
             with conn.getresponse() as response:
+                if path.startswith("/direct/") and response.status == 200:
+                    self.assertEqual(response.getheader("Cache-Control"), "no-store")
+                    self.assertIsNone(response.getheader("Access-Control-Allow-Origin"))
+                    self.assertEqual(response.headers.get_content_type(), "application/json")
                 return response.status, response.read().decode()
 
         link = f"{bv}?v={token}"
@@ -59,14 +64,41 @@ class TrialTests(unittest.TestCase):
             self.assertIn("新视频 &lt;test&gt;", body)
             self.assertNotIn("invalid.example", body)
             self.assertIn("/stream/" + link, body)
+            self.assertIn("/direct/" + link, body)
         self.assertEqual(request("/stream/" + link, "HEAD")[0], 200)
         self.assertEqual(request("/watch/" + self.bv)[0], 200)
         with patch.object(trial, "open_stream") as stream:
-            for route in ("embed", "watch", "stream", "preload"):
+            for route in ("embed", "watch", "stream", "preload", "direct", "lite"):
                 for bad in (bv, "BVabcdefghij?v=" + token, link + "x", link + "&a=b",
                             bv + "?v=" + video_token(b"y" * 32, bv, "", "")):
                     self.assertEqual(request(f"/{route}/{bad}")[0], 404)
+            direct = "/direct/" + link
+            headers = {"X-Player-Direct": "1"}
+            url = "https://a.bilivideo.com/demo.mp4?temporary=1"
+            with patch.object(trial, "resolve", return_value=trial.Mp4Source((url,), 8)) as resolve:
+                self.assertEqual(request(direct)[0], 403)
+                self.assertEqual(request(direct, "HEAD", headers)[0], 403)
+                self.assertEqual(request("/direct/" + self.bv, headers=headers)[0], 403)
+                for site in ("cross-site", "same-site"):
+                    self.assertEqual(request(direct, headers={**headers, "Sec-Fetch-Site": site})[0], 403)
+                resolve.assert_not_called()
+                status, body = request(direct, headers={**headers, "Sec-Fetch-Site": "same-origin"})
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(body), {"url": url})
+                self.assertEqual(resolve.call_args.args[0], bv)
             stream.assert_not_called()
+        self.assertEqual(request("/lite/" + self.bv)[0], 403)
+        normal = {"format": "mp4720", "durl": [{"url": url, "size": 8}]}
+        lite = {"format": "mp4", "durl": [{"url": url + "&lite=1", "size": 4}]}
+        with patch.object(trial, "api", side_effect=[{"cid": 1}, normal, {"cid": 1}, lite]) as api, \
+             patch.object(trial, "upstream", side_effect=[
+                 self.partial(b"abcdefgh", 0, 8), self.partial(b"xy", 0, 4), self.partial(b"zw", 2, 4)]):
+            trial.preload(bv)
+            self.assertEqual(request("/lite/" + link, headers={"Range": "bytes=0-1"}), (206, "xy"))
+            self.assertEqual(request("/lite/" + link, headers={"Range": "bytes=2-"}), (206, "zw"))
+            self.assertEqual(request("/stream/" + link, headers={"Range": "bytes=0-1"}), (206, "ab"))
+            self.assertEqual(api.call_args.kwargs["platform"], "html5")
+            self.assertEqual(api.call_args.kwargs["qn"], 32)
 
     @staticmethod
     def partial(data, first, total):
@@ -113,11 +145,14 @@ class TrialTests(unittest.TestCase):
             self.assertNotIn(main.mac_origin.encode(), get(primary, f"/{route}/{self.bv}", server)[2])
         with patch.object(trial, "catalog") as catalog, patch.object(trial, "preload") as preload:
             self.assertEqual(get(edge, "/stream/" + link, method="HEAD"), (200, origin, b""))
+            self.assertEqual(get(edge, "/lite/" + link, method="HEAD"), (200, origin, b""))
+            self.assertEqual(get(edge, "/lite/" + link, peer="100.64.0.9")[0], 403)
             self.assertEqual(get(edge, "/preload/" + link), (200, origin, b""))
             self.assertEqual(get(edge, "/preload/" + link, page="https://other.invalid")[:2], (403, None))
             self.assertEqual(get(edge, "/preload/" + link, peer=sender + ", 100.64.0.9")[0], 403)
             self.assertEqual(get(edge, "/preload/" + self.bv)[0], 404)
-            for path in ("/", "/trial.xml", "/watch/" + link, "/embed/" + link, "/bili.sgmodule"):
+            for path in ("/", "/trial.xml", "/watch/" + link, "/embed/" + link,
+                         "/direct/" + link, "/bili.sgmodule"):
                 self.assertEqual(get(edge, path)[0], 404)
             preload.assert_called_once_with(self.bv)
             catalog.assert_not_called()

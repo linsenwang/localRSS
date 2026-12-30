@@ -389,8 +389,8 @@ class StreamTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("node"), "用 Node.js 离线模拟浏览器的媒体事件")
 class PageTests(unittest.TestCase):
-    def test_mac_stall_pause_resume_and_remote_retry(self):
-        page = player.player_page(player.Video(BV, "demo", "", None), {}, True)
+    def test_direct_mac_stall_pause_resume_and_remote_retry(self):
+        page = player.player_page(player.Video(BV, "demo", "", None), {}, True, token="signed")
         script = page.split("<script>", 1)[1].split("</script>", 1)[0]
         # 运行实际页面脚本。以手动事件和虚拟计时器代替浏览器、计时等待与网络。
         check = r"""
@@ -434,23 +434,106 @@ class PageTests(unittest.TestCase):
         const timers = new Set()
         const setTimeout = (fn, ms) => { const t = {fn, ms}; timers.add(t); return t }
         const clearTimeout = timer => timers.delete(timer)
-        const expire = () => { for (const t of [...timers]) if (t.ms === 4500) t.fn() }
-        async function launch() {
+        const expire = (ms = 3000) => {
+          for (const t of [...timers]) if (t.ms === ms && timers.delete(t)) t.fn()
+        }
+        const cdn = 'https://a.bilivideo.com/demo.mp4'
+        const relay = '/stream/BV1234567890?v=signed'
+        const lite = '/lite/BV1234567890?v=signed'
+        const macLite = 'https://mac.invalid' + lite
+        const mac = 'https://mac.invalid' + relay
+        const requests = []
+        const tick = () => new Promise(setImmediate)
+        async function launch({status = 403, touch = 0, early = false, url = cdn} = {}) {
           timers.clear()
+          requests.length = 0
           delete video._src
           video.paused = true
           video.currentTime = 0
           video.error = null
+          class IntersectionObserver {
+            constructor(fn) { this.fn = fn }
+            observe() { this.fn([{isIntersecting: true}]) }
+            disconnect() {}
+          }
           require('node:vm').runInNewContext(script, {
-            document, window: {}, navigator: {platform: 'MacIntel'},
-            fetch: async () => ({ok: true}), setTimeout, clearTimeout
+            document, window: {IntersectionObserver}, IntersectionObserver, AbortController,
+            navigator: {platform: 'MacIntel', maxTouchPoints: touch},
+            fetch: async (path, options) => {
+              requests.push([path, options])
+              if (path.startsWith('/direct/')) return {ok: true, json: async () => ({url})}
+              if (path === cdn) return {status}
+              return {ok: true}
+            }, setTimeout, clearTimeout
           })
-          await new Promise(setImmediate)
+          if (!early) {
+            await tick() // Mac 的 HEAD 探测先完成。
+            expire(350)
+            await tick()
+          }
           elements['#start'].onclick()
-          assert.match(video.src, /^https:\/\/mac\.invalid\//)
+          assert.equal(video.src, early ? relay : status === 206 && url === cdn ? cdn : touch ? relay : mac)
           assert.equal(video.playbackRate, 2)
         }
         setImmediate(async () => {
+          await launch({status: 206})
+          assert.equal(requests.find(([p]) => p === cdn)[1].headers.Range, 'bytes=0-1')
+          assert.ok(requests.some(([p]) => p.startsWith('https://mac.invalid/preload/')))
+          assert.ok(!requests.some(([p]) => p.startsWith('/preload/')))
+          video.readyState = 4
+          video.emit('playing')
+          video.currentTime = 38
+          video.playbackRate = 2.5
+          video.emit('ratechange')
+          video.readyState = 2
+          video.emit('waiting')
+          const timer = [...timers].find(t => t.ms === 3000)
+          video.emit('stalled')
+          assert.ok(timers.has(timer))
+          expire()
+          assert.equal(video.src, mac)
+          // 第一条备用线路尚未拿到元数据就失败，WebKit 可能仍报告 0 秒。
+          video.currentTime = 0
+          video.error = {code: 4}
+          video.emit('error')
+          assert.equal(video.src, relay)
+          assert.equal(video.currentTime, 38)
+          assert.equal(video.playbackRate, 2.5)
+          video.readyState = 2
+          video.emit('waiting')
+          expire()
+          assert.equal(video.src, macLite)
+          assert.equal(video.crossOrigin, 'anonymous')
+          const connecting = [...timers].find(t => t.ms === 3000)
+          video.readyState = 1
+          video.emit('loadedmetadata')
+          assert.ok(!timers.has(connecting))
+          expire()
+          assert.equal(video.src, lite)
+          assert.equal(video.currentTime, 38)
+          assert.equal(video.playbackRate, 2.5)
+
+          await launch({touch: 5, status: 206})
+          assert.ok(!requests.some(([p]) => p.startsWith('https://mac.invalid')))
+          assert.ok(!requests.some(([p]) => p.includes('/preload/')))
+          video.error = {code: 2}
+          video.emit('error')
+          assert.equal(video.src, relay)
+          assert.equal(video.crossOrigin, undefined)
+          await launch({touch: 5, status: 206, early: true})
+          await tick()
+          assert.equal(video.src, relay)
+          expire()
+          assert.equal(video.src, cdn)
+          await launch({touch: 5})
+          expire()
+          assert.equal(video.src, relay)
+          assert.ok(requests.some(([p]) => p.startsWith('/preload/')))
+          assert.equal(requests.filter(([p]) => p === cdn).length, 1)
+          const invalid = 'https://a.bilivideo.com.invalid/demo'
+          await launch({status: 206, url: invalid})
+          assert.ok(!requests.some(([p]) => p === invalid))
+
           await launch()
           video.readyState = 4
           video.emit('playing')
@@ -465,16 +548,23 @@ class PageTests(unittest.TestCase):
           video.play()
           video.emit('waiting')
           expire()
-          assert.equal(video.src, '/stream/BV1234567890')
+          assert.equal(video.src, relay)
           assert.equal(video.crossOrigin, undefined)
           assert.equal(video.currentTime, 42)
           assert.equal(video.playbackRate, 1.5)
           video.error = {code: 2}
           video.emit('error')
+          assert.equal(video.src, macLite)
+          video.error = {code: 2}
+          video.emit('error')
+          assert.equal(video.src, lite)
+          assert.equal(notice.hidden, true)
+          video.error = {code: 4}
+          video.emit('error')
           assert.equal(notice.hidden, false)
           elements['#retry'].onclick()
           assert.equal(notice.hidden, true)
-          assert.equal(video.src, '/stream/BV1234567890')
+          assert.equal(video.src, relay)
           assert.equal(video.currentTime, 42)
           assert.equal(video.playbackRate, 1.5)
           await launch()
@@ -486,7 +576,7 @@ class PageTests(unittest.TestCase):
           assert.equal(video.paused, true)
           assert.equal(notice.hidden, false)
           elements['#retry'].onclick()
-          assert.equal(video.src, '/stream/BV1234567890')
+          assert.equal(video.src, relay)
           assert.equal(video.currentTime, 56)
           assert.equal(video.paused, false)
           await launch()
@@ -494,7 +584,7 @@ class PageTests(unittest.TestCase):
           video.error = {code: 2}
           video.pause()
           video.emit('error')
-          assert.equal(video.src, '/stream/BV1234567890')
+          assert.equal(video.src, relay)
           assert.equal(video.paused, false)
         })
         """

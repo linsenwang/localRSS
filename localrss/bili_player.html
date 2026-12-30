@@ -97,7 +97,17 @@ indicate(speed)
 const streamPath = '/stream/@@bvid@@@@query@@'
 const preloadPath = '/preload/@@bvid@@@@query@@'
 const alternate = document.body.dataset.macOrigin
-let mediaOrigin = ''
+const directPath = '/direct/@@bvid@@@@query@@'
+const litePath = '/lite/@@bvid@@@@query@@'
+const signed = directPath.includes('?v=')
+const tried = new Set()
+let macReady = false
+let macLiteReady = false
+let directURL = ''
+let checkAfter = 0
+let checking = false
+let resumeAt = 0
+let currentRoute
 let stallTimer
 let playAttempt = 0
 let pausedByUser = false
@@ -105,10 +115,59 @@ let pausedByUser = false
 if (alternate && navigator.platform === 'MacIntel' && !navigator.maxTouchPoints) {
   fetch(alternate + streamPath, {method: 'HEAD', cache: 'no-store', credentials: 'omit'})
     .then(response => {
-      if (response.ok && !video.hasAttribute('src')) mediaOrigin = alternate
+      macReady = response.ok
+      macLiteReady = response.ok
     }).catch(() => {})
 }
-// 只预热用户停留查看的视频。手机在点击前不请求视频字节。
+// 设备可能拿不到服务器解析的地址。先检查 WebKit 起播所需的两字节范围，
+// 只用可跨域读取的 HTTPS 镜像，探测期间点击仍能同步调用 play()。
+async function checkDirect() {
+  if (checking || Date.now() < checkAfter || !signed || tried.has('direct')) return
+  checking = true
+  directURL = ''
+  checkAfter = Date.now() + 30000
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 1800)
+  const options = {cache: 'no-store', credentials: 'omit', redirect: 'error', signal: controller.signal}
+  try {
+    const reply = await fetch(directPath, {...options, headers: {'X-Player-Direct': '1'}})
+    if (!reply.ok) return
+    const {url} = await reply.json()
+    if (typeof url !== 'string' || !/^https:\/\/[a-zA-Z0-9.-]+\.bilivideo\.com\/\S+$/.test(url)) return
+    const probe = await fetch(url, {...options, headers: {Range: 'bytes=0-1'}})
+    // 即便镜像忽略 Range，也不要下载整个视频。
+    if (probe.status === 206) {
+      directURL = url
+      checkAfter = Date.now() + 300000
+    }
+    await probe.body?.cancel()
+  } catch {
+    // 网络、跨域或超时错误都由现有线路接手。
+  } finally {
+    clearTimeout(timeout)
+    checking = false
+  }
+}
+async function warmup() {
+  // 本机节点已就绪时可以并行预热。服务器只在直连不可用时才代取视频。
+  const probe = checkDirect()
+  if (!macReady) await probe
+  if (directURL || document.hidden || video.hasAttribute('src')) return
+  const target = macReady ? alternate : ''
+  try {
+    const response = await fetch(target + preloadPath, {
+      headers: target ? {} : {'X-Player-Preload': '1'}, cache: 'no-store', credentials: 'omit'
+    })
+    if (target && !response.ok) {
+      macReady = false
+      // 本机服务可能只取不到高清文件，仍可播放另一个公开版本。
+      macLiteReady = response.status === 502
+    }
+  } catch {
+    if (target) macReady = macLiteReady = false
+  }
+}
+// 只预热用户停留查看的视频。
 let warmTimer
 let visible = false
 const observer = window.IntersectionObserver && new IntersectionObserver(([entry]) => {
@@ -125,14 +184,7 @@ function scheduleWarmup() {
   if (!visible || document.hidden || navigator.connection?.saveData || video.hasAttribute('src')) return
   warmTimer = setTimeout(() => {
     stopWarmup()
-    const target = mediaOrigin
-    fetch(target + preloadPath, {
-      headers: target ? {} : {'X-Player-Preload': '1'}, cache: 'no-store', credentials: 'omit'
-    }).then(response => {
-      if (!response.ok && target && !video.hasAttribute('src')) mediaOrigin = ''
-    }).catch(() => {
-      if (target && !video.hasAttribute('src')) mediaOrigin = ''
-    })
+    warmup()
   }, 350)
 }
 if (observer) {
@@ -143,27 +195,35 @@ function stopWatching() {
   clearTimeout(stallTimer)
   stallTimer = undefined
 }
-// 起播、拖动进度以及播放中断都可能只收到 waiting 而没有 error。
+function nextRoute() {
+  if (directURL && Date.now() < checkAfter && !tried.has('direct')) return 'direct'
+  if (macReady && !tried.has('mac')) return 'mac'
+  if (!tried.has('relay')) return 'relay'
+  if (signed && macLiteReady && !tried.has('macLite')) return 'macLite'
+  if (signed && !tried.has('lite')) return 'lite'
+}
 // 重复的等待事件不重置倒计时，暂停和正常播放则立刻取消。
-function watchMac() {
-  if (!mediaOrigin || stallTimer !== undefined || video.paused || video.ended) return
+function watchStall() {
+  if (stallTimer !== undefined || video.paused || video.ended) return
+  checkDirect()
   const position = video.currentTime
   stallTimer = setTimeout(() => {
     stopWatching()
-    if (mediaOrigin && !video.paused && !video.ended &&
-        (video.readyState < 3 || video.currentTime === position)) fallback()
-  }, 4500)
-}
-function fallback() {
-  mediaOrigin = ''
-  loadAndPlay()
+    const next = nextRoute()
+    // 同一条中继线路首次握手慢时，重连下载小文件也会从头等待。
+    if (currentRoute === 'relay' && next === 'lite' && !video.readyState && !resumeAt) return
+    if (next && !video.paused && !video.ended &&
+        (video.readyState < 3 || video.currentTime === position)) loadAndPlay()
+  }, 3000)
 }
 function failed(error) {
   stopWatching()
   const needsClick = error?.name === 'NotAllowedError'
-  if (mediaOrigin && !needsClick) {
-    if (!pausedByUser) return fallback()
-    mediaOrigin = ''
+  if (needsClick) {
+    // 浏览器需要新的用户手势，保留当前线路。
+    tried.delete(currentRoute)
+  } else if (!pausedByUser && nextRoute()) {
+    return loadAndPlay()
   }
   notice.hidden = false
   notice.querySelector('span').textContent = needsClick ? '请点击按钮继续播放' : ({
@@ -184,11 +244,23 @@ function play() {
 function loadAndPlay() {
   stopWatching()
   stopWarmup()
-  const position = video.currentTime
-  if (mediaOrigin) video.crossOrigin = 'anonymous'
+  currentRoute = nextRoute()
+  if (!currentRoute) {
+    // 手动重试从中继恢复，重新探测直连，避免自动循环换线。
+    tried.clear()
+    directURL = ''
+    checkAfter = 0
+    currentRoute = 'relay'
+  }
+  tried.add(currentRoute)
+  if (video.currentTime > 0) resumeAt = video.currentTime
+  if (['mac', 'macLite', 'direct'].includes(currentRoute)) video.crossOrigin = 'anonymous'
   else video.removeAttribute('crossorigin')
-  video.src = mediaOrigin + streamPath
-  if (position > 0) video.currentTime = position
+  video.src = {
+    direct: directURL, mac: alternate + streamPath, relay: streamPath,
+    macLite: alternate + litePath, lite: litePath
+  }[currentRoute]
+  if (resumeAt > 0) video.currentTime = resumeAt
   setSpeed(speed)
   notice.hidden = true
   rates.hidden = false
@@ -206,7 +278,16 @@ function toggle() {
 }
 start.onclick = toggle
 document.querySelector('#retry').onclick = loadAndPlay
-video.addEventListener('loadedmetadata', () => setSpeed(speed))
+video.addEventListener('loadedmetadata', () => {
+  if (resumeAt > 0 && !video.currentTime) video.currentTime = resumeAt
+  resumeAt = 0
+  setSpeed(speed)
+  // 已收到元数据说明起播有进展，给首帧留出缓冲时间。
+  if (stallTimer !== undefined) {
+    stopWatching()
+    watchStall()
+  }
+})
 video.addEventListener('ratechange', () => {
   if (video.readyState && video.playbackRate > 0) speed = video.playbackRate
   indicate(video.playbackRate)
@@ -214,10 +295,10 @@ video.addEventListener('ratechange', () => {
 video.addEventListener('error', () => { if (video.error) failed() })
 video.addEventListener('play', () => {
   pausedByUser = false
-  watchMac()
+  watchStall()
 })
-video.addEventListener('waiting', watchMac)
-video.addEventListener('stalled', () => { if (video.readyState < 3) watchMac() })
+video.addEventListener('waiting', watchStall)
+video.addEventListener('stalled', () => { if (video.readyState < 3) watchStall() })
 video.addEventListener('playing', () => {
   stopWatching()
   showRates()
