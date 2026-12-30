@@ -326,6 +326,65 @@ class HistoryTests(unittest.TestCase):
 
 
 class FetchReliabilityTests(unittest.TestCase):
+    def test_activity_body_recovers_held_answer_on_next_page_without_importing_history(self):
+        provider = zhihu.ZhihuProvider({"token": "demo", "max_pages": 2})
+        row = dict(target_type="answer", question_id="1", target_id="2", created=1000,
+                   updated=1100, preview="摘要", answer_html='<p>完整正文</p><img data-original="/pic">')
+        newer = dict(row, target_id="3", created=1200)
+        held = provider._to_item(row)
+        held.extra["held"] = True
+        head = provider._to_item(newer)
+        provider.previous_items = [head, held]
+        provider._fetch_page = Mock(side_effect=[
+            {"items": [newer], "next": provider._first_url() + "&cursor=abc"},
+            {"items": [row, dict(row, target_id="9")], "is_end": True},
+        ])
+        provider._fulltext_with_retry = Mock(side_effect=RuntimeError("offline"))
+        result = provider.fetch(None, {head.id, held.id})
+        self.assertEqual([i.id for i in result], [head.id])
+        copy = held.detached()
+        provider._enrich_fulltext([copy], None)
+        provider._fulltext_with_retry.assert_not_called()
+        self.assertTrue(zhihu._has_fulltext(copy))
+        self.assertIn("完整正文", copy.content)
+        self.assertIn('src="/pic"', copy.content)
+        self.assertNotIn("完整正文", held.content)
+        stale = held.detached()
+        stale.extra["updated"] -= 1
+        with redirect_stderr(StringIO()):
+            provider._enrich_fulltext([stale], None)
+        self.assertFalse(zhihu._has_fulltext(stale))
+        provider._fulltext_with_retry.assert_called_once()
+
+    @unittest.skipUnless(shutil.which("node"), "用 Node.js 回放知乎动态响应")
+    def test_only_explicitly_complete_free_answers_are_reused(self):
+        script = zhihu.EXTRACT_JS.replace("__PAGE_CHECK__", "")
+        harness = """
+        const base = {type:'answer', content:'<p>正文</p>', content_need_truncated:false}
+        const data = [{}, {content_need_truncated:true}, {content_need_truncated:null},
+          {paid_info:{type:'paid'}}, {is_collapsed:true}, {type:'article'}]
+          .map(o=>({target:{...base,...o}}))
+        const fetch = async () => ({ok:true, json:async()=>({data})})
+        ;(__SCRIPT__).then(result=>console.log(JSON.stringify(result.items.map(i=>i.answer_html))))
+        """.replace("__SCRIPT__", script)
+        out = subprocess.run(["node", "-"], input=harness, text=True,
+                             check=True, capture_output=True, timeout=10)
+        self.assertEqual(json.loads(out.stdout), ["<p>正文</p>", "", "", "", "", ""])
+
+    def test_blocked_detail_is_not_repeated_or_published(self):
+        provider = zhihu.ZhihuProvider({"token": "demo", "batch_answers": False})
+        item = answer(1100)
+        provider._from_fetched_page = Mock(return_value=None)
+        provider._goto = Mock(return_value=item.link)
+        provider.pause = Mock()
+        bridge = Mock(spec=zhihu.Bridge)
+        bridge.evaluate.return_value = {"status": 403, "finalUrl": item.link}
+        with redirect_stderr(StringIO()):
+            provider._enrich_fulltext([item], bridge)
+        provider._goto.assert_called_once()
+        provider.pause.assert_not_called()
+        self.assertFalse(zhihu._has_fulltext(item))
+
     def test_throttling_and_server_errors_are_not_login_failures(self):
         bridge = Mock(spec=zhihu.Bridge)
         for status, expected in ((200, True), (401, False), (403, False),

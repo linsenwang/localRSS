@@ -1,6 +1,7 @@
 """隔离测试 Chrome 线程、远端镜像以及与被测主机独立的监控。"""
 import json
 import os
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -74,6 +75,25 @@ feeds:
         groups = cli._feed_groups(self.cfg.feeds, cli.providers.available_types())
         self.assertEqual(len(groups), 2)
         self.assertFalse(cli._needs_browser(self.source, cli.providers.available_types()))
+
+    def test_partial_remote_failure_only_downloads_completed_feeds(self):
+        result = subprocess.CompletedProcess([], 1, '部分失败\nLOCAL_RSS_COMPLETED=["topic"]\n')
+        with (patch.dict(os.environ, LOCAL_RSS_SCHEDULED="0"),
+              patch.object(mirror.subprocess, "run", side_effect=[result, None]) as run):
+            rows = mirror.sync(self.cfg.feeds[:2], self.cfg, threading.Event(), False, cli._feed_url)
+            self.assertEqual(rows[0][1]["new_visible"], 1)
+            self.assertIsInstance(rows[1][2], RuntimeError)
+            self.assertNotIn("other", run.call_args.kwargs["input"])
+            self.assertIn("output/topic.xml", run.call_args.kwargs["input"])
+
+    def test_remote_failure_without_confirmed_success_never_installs_old_cache(self):
+        for status, output in [(255, ""), (1, "没有结果"), (1, 'LOCAL_RSS_COMPLETED=["foreign"]\n')]:
+            result = subprocess.CompletedProcess([], status, output)
+            with (patch.dict(os.environ, LOCAL_RSS_SCHEDULED="0"),
+                  patch.object(mirror.subprocess, "run", return_value=result) as run,
+                  self.assertRaises(subprocess.CalledProcessError)):
+                self.sync()
+            run.assert_called_once()
 
     def test_archive_upload_requires_opt_in_and_only_sends_selected_articles(self):
         directory = self.cfg.archive_dir

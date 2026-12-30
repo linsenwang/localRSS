@@ -161,6 +161,45 @@ class IthomeTests(PublicFeedTests):
 
 
 class LatepostTests(PublicFeedTests):
+    def test_static_listing_repages_without_losing_cards_and_keeps_legacy_ids(self):
+        def card(n):
+            return (f'<article class="card card--data"><h2><a href="/news/dj_detail/{n}/">'
+                    f'A &amp; B {n}</a></h2><p>摘要</p><time datetime="2026-12-30T17:58:00.000Z">'
+                    '</time><img src="/cover?a=1&amp;b=2"></article>')
+
+        provider = latepost.LatepostProvider({"limit": 2, "max_pages": 3, "fulltext": False})
+        provider.http.get = Mock(side_effect=[
+            card(5) + card(4) + card(3) + '<a rel="next" href="/zh/news/page/2/">下一页</a>',
+            card(2) + card(1),
+        ])
+        rows = provider.fetch(None, {"latepost:1"})
+        self.assertEqual([r.id for r in rows], [f"latepost:{n}" for n in (5, 4, 3, 2)])
+        self.assertEqual(provider.http.get.call_args.args[0], latepost.NEWS_PAGE + "page/2/")
+        self.assertEqual(rows[0].published.isoformat(), "2026-12-31T01:58:00+08:00")
+        self.assertEqual(rows[0].title, "A & B 5")
+        self.assertIn("a=1&amp;b=2", rows[0].content)
+        with self.assertRaises(RuntimeError):
+            latepost._cards("<html>维护中</html>")
+
+    def test_new_article_checks_id_and_only_keeps_prose(self):
+        provider = self.provider()
+        item = provider._from_row({"id": 10})
+        page = ('<article data-article-id="10"><h1>新标题</h1><div class="byline">'
+                '<a itemprop="author">作者甲</a><span itemprop="editor">乙</span></div>'
+                '<time datetime="2026-12-30T10:58:00Z"></time><div class="prose" data-test="1">'
+                '<p>正文</p><div><img src="/image"></div></div><div>相关推荐</div></article>')
+        provider.http.get.return_value = page
+        full = provider._with_fulltext(item)
+        self.assertEqual(full.author, "作者甲（编辑：乙）")
+        self.assertEqual(full.title, "新标题")
+        self.assertEqual(full.published.hour, 18)
+        self.assertTrue(full.extra["fulltext"])
+        self.assertIn("https://www.latepost.com/image", full.content)
+        self.assertNotIn("相关推荐", full.content)
+        provider.http.get.return_value = page.replace('id="10"', 'id="11"')
+        with self.assertRaises(RuntimeError):
+            provider._with_fulltext(item)
+
     @staticmethod
     def provider():
         provider = latepost.LatepostProvider({"limit": 1, "max_pages": 2})

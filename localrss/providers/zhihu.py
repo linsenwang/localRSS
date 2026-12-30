@@ -197,6 +197,10 @@ __PAGE_CHECK__
       target_id: t.id || '',
       title: t.title || q.title || '',
       preview: preview.slice(0, 800),
+      // 只复用动态列表明确标为未截断的普通回答。摘要仍用于过滤和去重。
+      answer_html: t.type === 'answer' && t.content_need_truncated === false
+        && !t.is_collapsed && !t.paid_info?.type && !t.paid_info?.content
+        && typeof t.content === 'string' ? t.content : '',
       link: t.url || '',
       question_id: q.id || '',
       author: (t.author && t.author.name) || (a.actor && a.actor.name) || ''
@@ -435,6 +439,8 @@ def _extract_js(title_selectors: list[str], content_selectors: list[str]) -> str
             return false;
         }}
 
+        const status = performance.getEntriesByType('navigation')[0]?.responseStatus;
+        if (status === 403 || status === 429) return {{ finalUrl: location.href, status }};
         const started = Date.now();
         let best = pick();
         let expanded = false;
@@ -1139,6 +1145,10 @@ def _notification_window(
     return window
 
 
+class _PageRestricted(RuntimeError):
+    """知乎明确拒绝了详情页请求，本轮不重复导航。"""
+
+
 @register
 class ZhihuProvider(Provider):
     type = "zhihu"
@@ -1152,6 +1162,7 @@ class ZhihuProvider(Provider):
     _notification_limit: int | None = None
     _badge_head: list[Item] | None = None
     _scan_gap: dict | None = None
+    _answer_bodies: dict[tuple[str, int], str] | None = None
 
     @property
     def mode(self) -> str:
@@ -1380,6 +1391,7 @@ class ZhihuProvider(Provider):
                     provider._skip_probe = True
 
     def fetch(self, bridge: Bridge, known_ids: set[str]) -> list[Item]:
+        self._answer_bodies = {}
         self._image_url = ""
         self._badge_head = None
         self._scan_gap = None
@@ -1441,21 +1453,42 @@ class ZhihuProvider(Provider):
         delay_s = float(self.opt("list_retry_delay_s", 15))
         label = f"知乎通知（{NOTIFICATION_ENTRIES[entry]}）" if entry else "知乎动态"
         template = NOTIFICATIONS_EXTRACT_JS if entry else EXTRACT_JS
+        # 旧版留下的待补回答可能已不在首页。补查仍受 max_pages 限制，
+        # 越过增量边界后只取待补正文，不把更早的动态当作新条目。
+        needed = {i.id for i in self.previous_items
+                  if i.id in known_ids and i.extra.get("held") and _answer_id(i)} if not entry else set()
+        backfill_only = False
 
         for page in range(1, max_pages + 1):
             visited.add(_page_key(url))
             current_offset = _notification_offset(url) if entry else 0
-            result = self.retry(
-                lambda u=url, p=page: self._fetch_page(bridge, u, p, template=template, label=label),
-                attempts=attempts, delay_s=delay_s, label=f"{label}第 {page} 页",
-            )
+            try:
+                result = self.retry(
+                    lambda u=url, p=page: self._fetch_page(bridge, u, p, template=template, label=label),
+                    attempts=1 if backfill_only else attempts, delay_s=delay_s, label=f"{label}第 {page} 页",
+                )
+            except StopRequested:
+                raise
+            except (RuntimeError, BridgeError, OSError) as exc:
+                if not backfill_only:
+                    raise
+                print(f"    [知乎] 补查旧动态失败，保留已取得的列表：{exc}", file=sys.stderr)
+                return list(items.values()), True, ""
 
             raw_items = result.get("items") or []
             page_items = [_notification_item(o, entry) if entry else self._to_item(o) for o in raw_items]
+            if not entry and self._answer_bodies is not None:
+                for row, item in zip(raw_items, page_items):
+                    needed.discard(item.id)
+                    body = row.get("answer_html")
+                    if (_answer_id(item) and _revision(item) and isinstance(body, str) and body):
+                        self._answer_bodies.setdefault((item.link, _revision(item)), body)
             # 游标落在上一页末尾时，两页可能重叠。不要让后一页的旧副本
             # 覆盖首页较新的合并人数，也避免重复归档。
             reached = False
             for item in page_items:
+                if backfill_only:
+                    continue
                 # 补查以缺口出现前的时间为界。旧条目可能早已滚出 state，
                 # 不应一路翻到账号第一条通知，更不能把旧历史作为新增发出。
                 if until and item.published:
@@ -1475,8 +1508,11 @@ class ZhihuProvider(Provider):
             # 动态首页持续插入少量新内容时，只要接上了上轮头条，就能把本轮
             # 剩余的页数用来补查，不必再消耗一整页确认已知记录。
             rejoined = resume and resume_after and resume_after in items
-            if rejoined or (known_ids and all(i.id in known_ids for i in page_items)):
-                if not until:
+            if backfill_only or rejoined or (known_ids and all(i.id in known_ids for i in page_items)):
+                if (not until and needed and page < max_pages and _page_key(url) not in visited
+                        and same_page(url, self._first_url())):
+                    backfill_only = True
+                elif not until:
                     return list(items.values()), True, ""
                 if resume:
                     url, resume = resume, ""
@@ -2159,8 +2195,25 @@ class ZhihuProvider(Provider):
             if key in todo or len(todo) < budget:
                 todo.setdefault(key, []).append(item)
 
+        from_list = 0
+        for key, group in list(todo.items()):
+            if key[0] != "answer" or not self._answer_bodies:
+                continue
+            revisions = {_revision(item) for item in group}
+            if len(revisions) != 1:
+                continue
+            raw = self._answer_bodies.get((key[1], revisions.pop()))
+            body = _clean_zhihu_html(raw) if raw else ""
+            if body:
+                for item in group:
+                    item.content = _rebuild_content(item.content, body)
+                    item.extra.update(fulltext=True, content_locked=True)
+                del todo[key]
+                from_list += 1
+        if from_list:
+            print(f"    [全文] 直接从知乎动态列表补全 {from_list} 条回答")
         if todo:
-            print(f"    [全文] 待补 {len(pending)} 条，本次请求 {len(todo)} 个页面")
+            print(f"    [全文] 还有 {len(todo)} 个页面需要单独获取")
         jobs = list(todo)
         batch: dict[str, dict] = {}
         for n, (item_type, url, item_id) in enumerate(jobs, 1):
@@ -2177,6 +2230,9 @@ class ZhihuProvider(Provider):
                                                          render_first=True)
                 else:
                     body = self._fulltext_with_retry(bridge, item_type, url, item_id)
+            except _PageRestricted as e:
+                print(f"    [全文] {e}，剩余详情下轮再试", file=sys.stderr)
+                break
             except StopRequested:
                 raise
             except Exception as e:
@@ -2220,7 +2276,7 @@ class ZhihuProvider(Provider):
                 if render_first and attempt == 0:
                     return self._from_page(bridge, item_type, url)
                 return self._fulltext(bridge, item_type, url, item_id)
-            except StopRequested:
+            except (StopRequested, _PageRestricted):
                 raise
             except RuntimeError:
                 if attempt >= max_retries:
@@ -2303,6 +2359,8 @@ class ZhihuProvider(Provider):
         rendered_url = (val or {}).get("finalUrl") or final_url
         if not same_page(rendered_url, url):
             raise RuntimeError(f"渲染期间被重定向到 {rendered_url}")
+        if val and val.get("status") in (403, 429):
+            raise _PageRestricted(f"知乎详情页返回 HTTP {val['status']}")
         if not val or not val.get("hasContent"):
             if item_type in OPTIONAL_CONTENT_TYPES:
                 # 问题可以没有描述（很常见），页面上就没有那块 —— 不是抓取失败

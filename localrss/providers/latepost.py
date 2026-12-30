@@ -1,27 +1,12 @@
-"""晚点LatePost provider（直连站点，不需要 WebBridge）。
-
-列表来自站点自己的接口：
-
-    POST https://www.latepost.com/news/get-news-data
-    page / limit / programa（0 全部，1 晚点独家，2 人物对话，4 长报道）
-
-详情页是服务端渲染的，正文就在 `#select-main` 里，不需要登录，也不依赖 JS。
-每条只抓一次详情，全文随条目存进 state；之后增量只看列表里有没有新 id。
-
-注意这里**不靠 id 递增去猜**：文章 id 看起来是连续递增的，但按 id 扫得先知道
-最新 id，遇到已删除/未发布的空号还得跳过；列表接口直接给时间序、标题和摘要，
-翻页也更稳。
-"""
+"""晚点 LatePost。读取新版静态报道列表和详情，沿用旧版数字 ID 去重。"""
 
 from __future__ import annotations
 
 import html
-import json
 import re
 import ssl
 import sys
 import urllib.error
-import urllib.parse
 import urllib.request
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -32,9 +17,8 @@ from . import register
 from .base import Provider
 
 BASE = "https://www.latepost.com"
-NEWS_PAGE = f"{BASE}/news"
-LIST_API = f"{BASE}/news/get-news-data"
-DETAIL_URL = f"{BASE}/news/dj_detail?id={{}}"
+NEWS_PAGE = f"{BASE}/zh/news/"
+DETAIL_URL = f"{BASE}/news/dj_detail/{{}}/"
 
 #: 晚点按北京时间发稿；站点没带时区，按 +08:00 解释。
 CST = timezone(timedelta(hours=8))
@@ -48,12 +32,10 @@ UA = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 )
 
-#: programa 的取值和页面上的栏目一一对应（0 = 不传，也就是全部）。
 PROGRAMAS = {
-    0: "全部",
-    1: "晚点独家",
-    2: "人物对话",
-    4: "长报道",
+    0: NEWS_PAGE,
+    1: f"{BASE}/zh/type/exclusive/",
+    2: f"{BASE}/zh/type/interview/",
 }
 
 _RE_TAGS = re.compile(r"<[^>]+>")
@@ -156,12 +138,45 @@ def _parse_list_time(raw: str, now: datetime | None = None) -> datetime | None:
     return _parse_ymd(text)
 
 
+def _published_time(fragment: str) -> datetime | None:
+    match = re.search(r'<time\b[^>]*\bdatetime="([^"]+)"', fragment)
+    if match:
+        try:
+            value = datetime.fromisoformat(match[1].replace("Z", "+00:00"))
+            return value.astimezone(CST) if value.tzinfo else value.replace(tzinfo=CST)
+        except ValueError:
+            pass
+    return None
+
+
+def _cards(page: str) -> list[dict]:
+    cards = re.findall(r'<article\b[^>]*class="card\b[^"]*"[^>]*>(.*?)</article>', page, re.S)
+    if not cards:
+        raise RuntimeError("晚点列表缺少报道卡片，保留原订阅")
+    rows = []
+    for card in cards:
+        link = re.search(r'<h2\b[^>]*>\s*<a\b[^>]*href="/news/dj_detail/([0-9]+)/?"[^>]*>(.*?)</a>', card, re.S)
+        published = _published_time(card)
+        if not link or not _squash(link[2]) or not published:
+            raise RuntimeError("晚点报道卡片缺少文章链接、标题或时间")
+        abstract = re.search(r'<p\b[^>]*>(.*?)</p>', card, re.S)
+        image = _RE_IMG.search(card)
+        src = _RE_SRC.search(image[0]) if image else None
+        rows.append(dict(id=link[1], title=link[2], published=published,
+                         abstract=abstract[1] if abstract else "",
+                         cover=html.unescape(src[1]) if src else ""))
+    return rows
+
+
 def _parse_detail_time(page: str, fallback: datetime | None) -> datetime | None:
     """详情页的精确时间：日期取 release_time，时分取页头的「10月19日 19:10」。
 
     页头有时是绝对日期，有时是「今天 00:10 / 昨天 21:10」。日期始终以
     release_time 为准，页头只负责补时分。
     """
+    stamp = _published_time(page.partition('class="prose"')[0])
+    if stamp:
+        return stamp
     base = fallback
     m = _RE_RELEASE.search(page)
     if m:
@@ -187,6 +202,14 @@ def _parse_detail_time(page: str, fallback: datetime | None) -> datetime | None:
 
 def _parse_author(page: str) -> str:
     """从文章头部取「文 / 编辑」，拼成 dc:creator 用的一行。"""
+    byline = _div_inner(page, 'class="byline"')
+    if byline:
+        names = re.findall(r'<(?:a|span)\b[^>]*itemprop="(author|editor)"[^>]*>(.*?)</(?:a|span)>', byline, re.S)
+        author, editor = ("、".join(_squash(n) for k, n in names if k == role)
+                          for role in ("author", "editor"))
+        if not editor:
+            return author
+        return f"{author}（编辑：{editor}）" if author else f"编辑：{editor}"
     block = _div_inner(page, 'class="article-header-author"')
     if not block:
         return ""
@@ -295,20 +318,6 @@ class _Http:
                 )
             raise
 
-    def post_form(self, url: str, fields: dict) -> bytes:
-        data = urllib.parse.urlencode(fields).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=data,
-            headers={
-                "User-Agent": UA,
-                "Content-Type": "application/x-www-form-urlencoded",
-                "X-Requested-With": "XMLHttpRequest",
-            },
-        )
-        with self._open(req) as resp:
-            return resp.read()
-
     def get(self, url: str) -> str:
         req = urllib.request.Request(url, headers={"User-Agent": UA})
         with self._open(req) as resp:
@@ -326,7 +335,9 @@ class LatepostProvider(Provider):
         try:
             self.programa = int(self.opt("programa", 0) or 0)
         except (TypeError, ValueError) as exc:
-            raise ValueError("latepost: options.programa 必须是 0 / 1 / 2 / 4") from exc
+            raise ValueError("latepost: options.programa 必须是 0 / 1 / 2") from exc
+        if self.programa == 4:
+            raise ValueError("晚点新版没有独立的长报道栏目，请调整 options.programa")
         if self.programa not in PROGRAMAS:
             raise ValueError(
                 "latepost: options.programa 只能是 0（全部）、1（晚点独家）、"
@@ -338,6 +349,8 @@ class LatepostProvider(Provider):
             "false", "0", "no", "off",
         )
         self.delay_s = max(0.0, float(self.opt("delay_s", 0.3)))
+        self._rows: list[dict] = []
+        self._next_page = 1
         self._failed_details: list[Item] = []
         self._summary_ids: set[str] = set()
         self.http = _Http(
@@ -349,7 +362,7 @@ class LatepostProvider(Provider):
     # ---------- 抓取 ----------
 
     def page_url(self) -> str:
-        return NEWS_PAGE
+        return PROGRAMAS[self.programa]
 
     def setup(self, bridge: Bridge) -> None:
         # 直连站点，不需要切标签页。
@@ -414,20 +427,16 @@ class LatepostProvider(Provider):
         return items
 
     def _list_page(self, page: int) -> list[dict]:
-        raw = self.http.post_form(
-            LIST_API,
-            {"page": page, "limit": self.limit, "programa": self.programa},
-        )
-        try:
-            payload = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as e:
-            raise RuntimeError(f"列表接口返回的不是 JSON：{e}") from e
-        if payload.get("code") != 1:
-            raise RuntimeError(
-                f"列表接口返回 code={payload.get('code')}："
-                f"{payload.get('msg') or payload}"
-            )
-        return list(payload.get("data") or [])
+        # 新站每页固定条数，与配置的 limit 无关。跨页切片，避免漏掉上一页的尾部。
+        end = page * self.limit
+        while self._next_page and len(self._rows) < end:
+            n = self._next_page
+            url = self.page_url() + (f"page/{n}/" if n > 1 else "")
+            listing = self.http.get(url)
+            rows = _cards(listing)
+            self._rows.extend(rows)
+            self._next_page = n + 1 if re.search(r'<a\b[^>]*\brel="next"', listing) else 0
+        return self._rows[end - self.limit:end]
 
     def _detail(self, news_id: str) -> str:
         return self.http.get(DETAIL_URL.format(news_id))
@@ -436,11 +445,11 @@ class LatepostProvider(Provider):
         news_id = str(row.get("id") or "").strip()
         if not news_id:
             return None
-        link = _abs_url(row.get("detail_url") or f"/news/dj_detail?id={news_id}")
+        link = _abs_url(row.get("detail_url") or DETAIL_URL.format(news_id))
         title = _squash(row.get("title", ""))
         abstract = _squash(row.get("abstract") or row.get("intro") or "")
         cover = _abs_url(row.get("cover", ""))
-        published = _parse_list_time(row.get("release_time", ""))
+        published = row.get("published") or _parse_list_time(row.get("release_time", ""))
         return Item(
             id=f"latepost:{news_id}",
             title=title or f"晚点LatePost {news_id}",
@@ -465,7 +474,10 @@ class LatepostProvider(Provider):
         news_id = item.extra["news_id"]
         page = self._detail(news_id)
 
-        title_m = _RE_TITLE.search(page)
+        current = re.search(r'<article\b[^>]*\bdata-article-id="([^"]+)"', page)
+        if current and current[1] != news_id:
+            raise RuntimeError("晚点详情页文章 ID 不匹配")
+        title_m = re.search(r"<h1\b[^>]*>(.*?)</h1>", page, re.S) or _RE_TITLE.search(page)
         if title_m:
             title = _squash(title_m.group(1))
             if title:
@@ -479,7 +491,9 @@ class LatepostProvider(Provider):
         if author:
             item.author = author
 
-        body = _sanitize_body(_div_inner(page, 'id="select-main"'))
+        body = _sanitize_body(_div_inner(page, 'class="prose"') or _div_inner(page, 'id="select-main"'))
+        if current and not body:
+            raise RuntimeError("晚点新版文章缺少正文")
         if not body:
             abstract = _parse_abstract(page)
             print(
@@ -509,6 +523,8 @@ class LatepostProvider(Provider):
     def fetch(self, bridge: Bridge | None, known_ids: set[str]) -> list[Item]:
         items: list[Item] = []
         seen: set[str] = set()
+        self._rows.clear()
+        self._next_page = 1
         self._failed_details.clear()
         self._summary_ids.clear()
 

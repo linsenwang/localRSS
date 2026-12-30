@@ -927,6 +927,7 @@ def _refresh(cfg: Config, feeds: list[FeedConfig], stop: threading.Event, refres
 
     close_tabs = cfg.chrome_profiles or (cfg.close_session and not keep_tabs)
     failed = 0
+    completed = []
     interrupted = False
     #: 本轮有新内容的源，抓完汇总成一条 macOS 通知（见文件末尾）
     news: list[str] = []
@@ -1022,6 +1023,7 @@ def _refresh(cfg: Config, feeds: list[FeedConfig], stop: threading.Event, refres
                     continue
 
                 _report_source(feed_cfg, r)
+                completed.append(feed_cfg.id)
                 # 编辑、合集、补全也可能改变订阅。仅 state 变化时不唤醒下游。
                 if r["changed"]:
                     changed = True
@@ -1100,6 +1102,9 @@ def _refresh(cfg: Config, feeds: list[FeedConfig], stop: threading.Event, refres
     if failed:
         line += f"；{failed} 个源失败"
     print(f"{line}（抓取总耗时 {time.monotonic() - refresh_start:.2f}s）")
+    if failed and os.environ.get("LOCAL_RSS_MIRROR_RESULT") == "1":
+        # 仅凭退出码 1 无法区分哪些源已完成发布。
+        print("LOCAL_RSS_COMPLETED=" + json.dumps(completed))
     if browser_only_failure:
         return 3
     return 1 if failed else 0

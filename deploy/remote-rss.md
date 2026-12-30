@@ -10,6 +10,8 @@
 
 在 Mac 执行 `./main.sh` 可立即刷新全部源，也可以指定源 ID。`./main.sh ping ithome` 只通知对应 Hub。服务器收到通知和阅读器确认投递分为两步。检查远端回执时查看下列命令输出中的 `delivery`，预期为「已确认」。
 
+手动刷新最多等待远端抓取 10 分钟。部分源失败时，rmsh 将成功的源 ID 返回给 Mac。Mac 只同步这些源，其余源保留上次订阅，本轮仍返回失败状态。SSH 断开或缺少可靠的成功清单时不会用旧缓存冒充刷新成功。
+
 ~~~sh
 ./main.sh schedule
 ssh rmsh 'cd ~/local_rss && docker compose ps && .venv/bin/python rss.py --status --json'

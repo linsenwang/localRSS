@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -118,8 +119,20 @@ def request(host, group, *, force=False, ping=False):
     if ping:
         args.append("--ping")
     args.extend(["--", *(f.id for f in group)])
-    command = "cd ~/local_rss && " + shlex.join(args)
-    subprocess.run([*SSH, host, command], check=True, timeout=300)
+    command = "cd ~/local_rss && LOCAL_RSS_MIRROR_RESULT=1 " + shlex.join(args)
+    proc = subprocess.run([*SSH, host, command], stdout=subprocess.PIPE, text=True, timeout=600)
+    output = proc.stdout if isinstance(proc.stdout, str) else ""
+    if proc.returncode == 1 and not ping:
+        logs, _, last = output.rstrip().rpartition("\n")
+        if last.startswith("LOCAL_RSS_COMPLETED="):
+            completed = json.loads(last.split("=", 1)[1])
+            if (isinstance(completed, list) and all(isinstance(x, str) for x in completed)
+                    and set(completed) < {f.id for f in group}):
+                print(logs)
+                return set(completed)
+    print(output, end="")
+    proc.check_returncode()
+    return {f.id for f in group}
 
 
 def sync(group, cfg, stop, force, topic_for):
@@ -128,19 +141,22 @@ def sync(group, cfg, stop, force, topic_for):
     root.mkdir(parents=True, mode=0o700, exist_ok=True)
     started = time.monotonic()
     manual = os.environ.get("LOCAL_RSS_SCHEDULED") != "1" or force
-    if manual:
-        request(host, group, force=force)
+    completed = request(host, group, force=force) if manual else {f.id for f in group}
     if stop.is_set():
         raise StopRequested()
-    files = [name for f in group for name in (
+    files = [name for f in group if f.id in completed for name in (
         "output/" + f.filename, f"state/{f.id}.json", f"state/.schedule/{f.id}.json")]
-    subprocess.run(["rsync", "-rtz", "--checksum", "--files-from=-", "-e", shlex.join(SSH),
-                    host + ":local_rss/", str(root) + "/"],
-                   input="\n".join(files) + "\n", text=True, check=True, timeout=90)
+    if files:
+        subprocess.run(["rsync", "-rtz", "--checksum", "--files-from=-", "-e", shlex.join(SSH),
+                        host + ":local_rss/", str(root) + "/"],
+                       input="\n".join(files) + "\n", text=True, check=True, timeout=90)
     results = []
     for f in group:
         if stop.is_set():
             raise StopRequested()
+        if f.id not in completed:
+            results.append((f, None, RuntimeError(f"{host} 抓取失败，保留上次订阅")))
+            continue
         try:
             row = _install(cfg, f, root, topic_for(cfg, f))
             row["elapsed"] = time.monotonic() - started
