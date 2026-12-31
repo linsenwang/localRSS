@@ -25,7 +25,7 @@ def notice(n, verb="喜欢了你的评论", link=ANSWER, count=1, actor=""):
     }, "all")
 
 
-class LikeDigestTests(unittest.TestCase):
+class NotificationDigestTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -49,6 +49,49 @@ class LikeDigestTests(unittest.TestCase):
         self.ids = [i.findtext("guid") for i in self.entries]
         self.assertEqual(result["dropped"], dropped)
         return result
+
+    def test_follows_wait_from_first_notice_and_keep_profile_links(self):
+        old = notice(1, "关注了你", "/people/old")
+        self.state.save([old])
+        self.refresh(1)
+        first = notice(2, "关注了你", "/people/first", actor="甲<&")
+        second = notice(3, "关注了你", "/people/second", count=2)
+        self.assertFalse(self.refresh(2, first)["changed"])
+        self.assertFalse(self.refresh(7, second)["changed"])
+        self.assertEqual(self.ids, [old.id])
+        self.assertEqual(self.refresh(8)["new_visible"], 1)
+        summary = self.entries[0]
+        self.assertEqual(summary.findtext("title"), "新增 3 位关注者")
+        self.assertEqual(summary.findtext("link"), zhihu.NOTIFICATIONS_PAGE)
+        for text in (first.link, second.link, "甲&lt;&amp;", "用户3"):
+            self.assertIn(text, summary.findtext("description"))
+        self.assertNotIn(old.link, summary.findtext("description"))
+        self.assertFalse(self.refresh(15, first, second, force=True)["changed"])
+
+    def test_follows_share_like_deadline_but_not_like_count(self):
+        self.refresh(1, notice(1))
+        self.refresh(2, notice(2, count=3))
+        self.refresh(7, notice(3, "关注了你", ""), notice(4, "关注了你的问题"),
+                     notice(5, "回复了你的评论"))
+        self.assertEqual(self.ids, ["zhihu-notif:5", "zhihu-notif:4", "zhihu-notif:1"])
+        self.assertEqual(self.refresh(8)["new_visible"], 1)
+        summary = self.entries[0]
+        self.assertEqual(summary.findtext("title"), "收到 3 个赞，新增 1 位关注者")
+        self.assertEqual(summary.findtext("link"), zhihu.NOTIFICATIONS_PAGE)
+        for text in (ANSWER, "用户2", "用户3"):
+            self.assertIn(text, summary.findtext("description"))
+
+    def test_filtered_follows_and_disabled_digest(self):
+        self.feed.exclude_keywords = ["忽略"]
+        self.refresh(1, notice(1, "关注了你", "/people/skip", actor="忽略"),
+                     notice(2, "关注了你", "/people/keep"), dropped=1)
+        self.refresh(7, dropped=1)
+        self.assertEqual(self.entries[0].findtext("title"), "新增 1 位关注者")
+        self.assertNotIn("忽略", self.entries[0].findtext("description"))
+        self.feed.options["like_digest_hours"] = 0
+        result = self.refresh(8, notice(3, "关注了你", "/people/new"), dropped=1)
+        self.assertEqual(result["new_visible"], 1)
+        self.assertIn("zhihu-notif:3", self.ids)
 
     def test_repeat_waits_and_comments_bypass_even_during_force(self):
         self.assertEqual(self.refresh(1, notice(1))["new_visible"], 1)

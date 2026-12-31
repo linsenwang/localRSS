@@ -81,6 +81,7 @@ def _avatar_size(url: str, template: str = "") -> str:
 # 在 https 页面里 fetch 会被当混合内容拦掉，所以下面统一改回 https。
 MODE_ACTIVITIES = "activities"
 MODE_NOTIFICATIONS = "notifications"
+# 关注和点赞共用汇总，沿用原来的 like_* 状态字段和 GUID，兼容已排队和已发布的通知。
 LIKE_DIGEST = "zhihu_like_digest"
 MODES = (MODE_ACTIVITIES, MODE_NOTIFICATIONS)
 
@@ -1059,11 +1060,20 @@ def _notification_target(item: Item) -> str:
     return url.netloc.lower() + path
 
 
+def _is_follow(item: Item) -> bool:
+    # 只收「关注我的」，不包括关注了问题、关注的问题有新回答等通知。
+    return str(item.extra.get("verb") or "").strip() in ("关注了你", "关注了您")
+
+
 def _like_digest(pending: list[Item], now: int) -> Item:
     """用发布时的快照生成一条汇总，后续重抓合并人数时不改已发的内容。"""
     groups: dict[str, list[Item]] = {}
+    follows = []
     for item in pending:
-        groups.setdefault(_notification_target(item), []).append(item)
+        if _is_follow(item):
+            follows.append(item)
+        else:
+            groups.setdefault(_notification_target(item), []).append(item)
 
     total = 0
     subject = f"{len(groups)} 条内容"
@@ -1079,10 +1089,25 @@ def _like_digest(pending: list[Item], now: int) -> Item:
         parts.append(f'<p><a href="{html.escape(first.link)}">{html.escape(target)}</a>'
                      f' · {count} 个赞<br>{html.escape(names)}</p>')
 
+    link = NOTIFICATIONS_PAGE
+    if follows:
+        count = sum(max(1, i.extra.get("merge_count", 0)) for i in follows)
+        title = f"新增 {count} 位关注者"
+        if groups:
+            title = f"收到 {total} 个赞，{title}"
+        parts.append("<p>新关注者</p>")
+        for item in follows:
+            name = html.escape(item.author or "知乎用户")
+            parts.append(f'<p><a href="{html.escape(item.link)}">{name}</a></p>')
+    else:
+        title = f"收到 {total} 个赞：{subject}"
+        if len(groups) == 1:
+            link = pending[0].link
+
     return Item(
         id=f"zhihu-like-digest:{pending[0].id}",
-        title=f"收到 {total} 个赞：{subject}",
-        link=pending[0].link if len(groups) == 1 else NOTIFICATIONS_PAGE,
+        title=title,
+        link=link,
         published=datetime.fromtimestamp(now),
         content="".join(parts),
         # 成员的原始记录可以比汇总更早滚出窗口。重抓这些 ID 时仍要认得它们。
@@ -1106,7 +1131,7 @@ def _like_members(items: list[Item]) -> dict[str, str]:
     return members
 
 
-def _hidden_like(item: Item) -> bool:
+def _hidden_notification(item: Item) -> bool:
     return "like_pending_since" in item.extra or "like_digest_id" in item.extra
 
 
@@ -1116,24 +1141,24 @@ def _is_like(item: Item) -> bool:
 
 
 def _notification_window(
-    items: list[Item], limit: int, ignored_likes: set[str], *,
+    items: list[Item], limit: int, ignored_ids: set[str], *,
     delayed: set[str] | None = None, previous_head: Item | None = None,
 ) -> list[Item]:
-    """分别保留最近的单条/汇总和接口原始记录，待发点赞两边都不占位置。"""
+    """分别保留最近的单条/汇总和接口原始记录，待汇总通知两边都不占位置。"""
     window = []
     raw_left = limit
     now = int(time.time())
     previous_time = sort_key(previous_head) if previous_head and previous_head.published else float("inf")
     for item in items:
-        if item.id in ignored_likes:
+        if item.id in ignored_ids:
             item.extra.pop("like_pending_since", None)
         elif delayed and item.id in delayed and (limit > 0 or sort_key(item) > previous_time):
-            # 新回复刚好占满窗口时，仍保留上次刷新后收到的赞。不把旧历史重新排队。
+            # 新回复刚好占满窗口时，仍保留上次刷新后收到的赞和关注。不把旧历史重新排队。
             item.extra["like_pending_since"] = now
         if "like_pending_since" in item.extra:
             window.append(item)
             continue
-        if "like_digest_id" in item.extra or item.id in ignored_likes:
+        if "like_digest_id" in item.extra or item.id in ignored_ids:
             # 保留最近的原始记录，便于核对短页和续查缺口。再早的只需汇总里的 ID。
             if raw_left > 0:
                 window.append(item)
@@ -1305,7 +1330,7 @@ class ZhihuProvider(Provider):
         return bridge.evaluate("location.href") or ""
 
     def _notification_history(self) -> list[Item]:
-        # 本地生成的点赞汇总不占知乎接口的分页位置。
+        # 本地生成的汇总不占知乎接口的分页位置。
         return [i for i in self.previous_items if i.extra.get("kind") != LIKE_DIGEST]
 
     def _probe_limit(self) -> int:
@@ -1790,17 +1815,17 @@ class ZhihuProvider(Provider):
                 self._place_scan_gap(window)
             return window
 
-        # 先标记再裁剪。待发点赞不挤掉 RSS 末尾的旧条目，也不会在高峰期先被裁掉。
+        # 先标记再裁剪。待汇总通知不挤掉 RSS 末尾的旧条目，也不会在高峰期先被裁掉。
         self._notification_limit = limit
         enabled = float(self.opt("like_digest_hours", 0)) > 0
-        # 队列可能远超 history。提前识别关键词命中的点赞，让它们只占原始记录的
+        # 队列可能远超 history。提前识别关键词命中的赞和关注，让它们只占原始记录的
         # 配额。真正的过滤和日志仍由 postprocess 针对窗口内条目完成。
         keywords = self.common.get("exclude_keywords")
-        ignored_likes = set()
-        if keywords and len(items) > limit and (enabled or any(_hidden_like(i) for i in items)):
+        ignored_ids = set()
+        if keywords and len(items) > limit and (enabled or any(_hidden_notification(i) for i in items)):
             exclude_by_keywords(
-                [i for i in items if _is_like(i)], keywords, text_of=self.keyword_text,
-                on_drop=lambda i, _: ignored_likes.add(i.id),
+                [i for i in items if _is_like(i) or _is_follow(i)], keywords, text_of=self.keyword_text,
+                on_drop=lambda i, _: ignored_ids.add(i.id),
             )
         known = {i.id for i in self.previous_items}
         seen = {_notification_target(i) for i in self.previous_items}
@@ -1814,36 +1839,38 @@ class ZhihuProvider(Provider):
         members = _like_members(items)
         delayed = set()
         # 从旧到新，同一轮首次遇到的内容也只单发一次。上线前已发布的条目原样保留。
-        # 待发点赞本身不占 history，候选区间也就不能提前按 history 截断。
+        # 关注链接指向各自的个人主页，从第一条起就汇总，无需匹配历史链接。
         for item in reversed(items):
             target = _notification_target(item)
             if item.id in members:
                 item.extra["like_digest_id"] = members[item.id]
                 item.extra.pop("like_pending_since", None)
-            elif enabled and item.id not in known and target and target in seen and _is_like(item):
+            elif enabled and item.id not in known and (
+                _is_follow(item) or (target and target in seen and _is_like(item))
+            ):
                 delayed.add(item.id)
             seen.add(target)
 
         head = self.previous_items[0] if self.previous_items else None
-        window = _notification_window(items, limit, ignored_likes, delayed=delayed, previous_head=head)
+        window = _notification_window(items, limit, ignored_ids, delayed=delayed, previous_head=head)
         if self._scan_gap is not None:
             self._place_scan_gap(window)
         return window
 
-    def _group_likes(self, items: list[Item], merged: list[Item]) -> list[Item]:
+    def _group_notifications(self, items: list[Item], merged: list[Item]) -> list[Item]:
         interval = float(self.opt("like_digest_hours", 0)) * 3600
         now = int(time.time())
         for item, _ in self.dropped_items:
             item.extra.pop("like_pending_since", None)
         pending = [i for i in items if "like_pending_since" in i.extra]
         if pending and now - min(i.extra["like_pending_since"] for i in pending) >= interval:
-            # 从首条待发通知起算，后续点赞不推迟截止时间。没有新通知时也能发出。
+            # 从首条待发通知起算，后续点赞或关注不推迟截止时间。没有新通知时也能发出。
             digest = _like_digest(pending, now)
             limit = self._notification_limit
             # 同秒抵达的评论优先。汇总会被立刻裁掉或挤掉一条本轮新回复时，
             # 保留队列到下次刷新，保证回复至少进入一次订阅。
-            ignored_likes = {i.id for i, _ in self.dropped_items if _is_like(i)}
-            singles = [i for i in merged if not _hidden_like(i) and i.id not in ignored_likes]
+            ignored_ids = {i.id for i, _ in self.dropped_items if _is_like(i) or _is_follow(i)}
+            singles = [i for i in merged if not _hidden_notification(i) and i.id not in ignored_ids]
             edge = singles[limit - 1] if limit and len(singles) >= limit else None
             if (edge is None or (not edge.extra.get("scan_gap") and sort_key(edge) < sort_key(digest)
                                  and any(i.id == edge.id for i in self.previous_items))):
@@ -1853,18 +1880,18 @@ class ZhihuProvider(Provider):
                 merged.append(digest)
                 merged.sort(key=sort_key, reverse=True)
                 if limit is not None:
-                    merged[:] = _notification_window(merged, limit, ignored_likes)
+                    merged[:] = _notification_window(merged, limit, ignored_ids)
                 self.derived_items += 1
 
         dropped = {i.id for i, _ in self.dropped_items}
         kept = [i for i in merged if i.id not in dropped]
-        visible = [i for i in kept if not _hidden_like(i)]
+        visible = [i for i in kept if not _hidden_notification(i)]
         self.grouped_items = len(kept) - len(visible)
         return visible
 
     def postprocess(self, items: list[Item], bridge: Bridge) -> list[Item]:
         if self.mode == MODE_NOTIFICATIONS:
-            return self._group_likes(super().postprocess(items, bridge), items)
+            return self._group_notifications(super().postprocess(items, bridge), items)
         merged = items
         # 上一轮在正文里标的 ＋/－ 记号先还原成干净正文：去重、编辑幅度、关键词
         # 过滤都只看原文。最后再按 extra.edit_base 重新标注（见 _annotate_edit）。
